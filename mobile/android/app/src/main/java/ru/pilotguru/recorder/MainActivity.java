@@ -6,10 +6,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
-import android.graphics.Color;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -23,8 +23,8 @@ import android.hardware.camera2.CaptureRequest;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
-import android.media.CamcorderProfile;
 import android.media.AudioManager;
+import android.media.CamcorderProfile;
 import android.media.ToneGenerator;
 import android.os.Bundle;
 import android.os.Environment;
@@ -38,7 +38,6 @@ import android.support.v4.app.ActivityCompat;
 import android.support.v4.content.ContextCompat;
 import android.view.Surface;
 import android.view.TextureView;
-import android.view.TextureView.SurfaceTextureListener;
 import android.view.WindowManager;
 import android.view.View;
 import android.widget.ImageButton;
@@ -49,8 +48,11 @@ import java.io.File;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static ru.pilotguru.recorder.SettingsConstants.PREF_LOG_PRESSURES;
@@ -65,32 +67,39 @@ public class MainActivity extends Activity {
         Manifest.permission.ACCESS_FINE_LOCATION
     };
 
-    private static final long FRAME_TIMEOUT_NS =
-            3000000000L;
+    private static final long CHECK_INTERVAL_MS = 1000L;
+    private static final long FRAME_TIMEOUT_NS = 3000000000L;
+    private static final long START_TIMEOUT_MS = 20000L;
 
-    private static final long CHECK_INTERVAL_MS = 500;
+    private static final int WARNING_COLOR =
+            Color.rgb(255, 165, 0);
 
     private final RecordingReadiness readiness =
             new RecordingReadiness();
 
-    private final Handler readinessHandler =
+    private final Handler mainHandler =
             new Handler(Looper.getMainLooper());
 
-    private boolean activityActive = false;
-    private boolean sensorsConnected = false;
-    private boolean isPreviewTextureAvailable = false;
-    private boolean isCameraOpened = false;
-    private boolean cameraOpening = false;
-    private boolean sessionReady = false;
-    private boolean startingRecording = false;
-    private boolean recordingConfirmed = false;
-    private boolean warningActive = false;
+    private final Set<String> activeWarnings =
+            new HashSet<>();
 
-    private long lastPreviewFrameNanos = 0;
-    private long recordingStartNanos = 0;
-    private long sessionGeneration = 0;
+    private boolean activityActive;
+    private boolean sensorsConnected;
+    private boolean previewAvailable;
+    private boolean cameraOpened;
+    private boolean cameraOpening;
+    private boolean sessionReady;
+    private boolean startingRecording;
+    private boolean recordingConfirmed;
+    private boolean stoppingRecording;
 
-    private String lastDisplayedStatus = "";
+    private long lastPreviewFrameNanos;
+    private long startRequestTimeMs;
+    private long sessionGeneration;
+
+    private long resultDisplayUntilMs;
+    private boolean lastSaveSuccessful;
+    private String persistentError = "";
 
     private ToneGenerator toneGenerator;
 
@@ -125,16 +134,27 @@ public class MainActivity extends Activity {
 
         @Override
         public void onLocationChanged(Location location) {
+
+            if (location != null &&
+                    location.isFromMockProvider()) {
+
+                readiness.resetGps();
+
+                return;
+            }
+
             readiness.onLocation(location);
         }
 
         @Override
         public void onProviderDisabled(String provider) {
+
             readiness.resetGps();
         }
 
         @Override
         public void onProviderEnabled(String provider) {
+
             readiness.resetGps();
         }
 
@@ -151,6 +171,7 @@ public class MainActivity extends Activity {
 
         @Override
         public void onSensorChanged(SensorEvent event) {
+
             readiness.onSensorEvent(event);
         }
 
@@ -161,7 +182,7 @@ public class MainActivity extends Activity {
         }
     };
 
-    private final Runnable readinessMonitor = new Runnable() {
+    private final Runnable healthTask = new Runnable() {
 
         @Override
         public void run() {
@@ -170,16 +191,34 @@ public class MainActivity extends Activity {
                 return;
             }
 
-            updateRecordingStatus();
+            try {
 
-            readinessHandler.postDelayed(
-                    this,
-                    CHECK_INTERVAL_MS);
+                updateSystemStatus();
+
+            } catch (RuntimeException e) {
+
+                android.util.Log.e(
+                        "RoadScan",
+                        "Health monitoring error",
+                        e);
+
+                displayStatus(
+                        "MONITOR ERROR",
+                        Color.RED);
+            }
+
+            if (activityActive) {
+
+                mainHandler.postDelayed(
+                        this,
+                        CHECK_INTERVAL_MS);
+            }
         }
     };
 
-    private final SurfaceTextureListener textureStatusListener =
-            new SurfaceTextureListener() {
+    private final TextureView.SurfaceTextureListener
+            textureListener =
+            new TextureView.SurfaceTextureListener() {
 
         @Override
         public void onSurfaceTextureAvailable(
@@ -187,8 +226,9 @@ public class MainActivity extends Activity {
                 int width,
                 int height) {
 
-            isPreviewTextureAvailable = true;
-            maybeConnectAllSensors();
+            previewAvailable = true;
+
+            maybeConnectSensors();
             maybeConnectCamera();
         }
 
@@ -203,12 +243,12 @@ public class MainActivity extends Activity {
         public boolean onSurfaceTextureDestroyed(
                 SurfaceTexture surface) {
 
-            isPreviewTextureAvailable = false;
+            previewAvailable = false;
 
             readiness.setCameraReady(false);
             readiness.cancelStart();
 
-            maybeStopRecording();
+            stopRecording();
             closeCamera();
 
             return true;
@@ -223,23 +263,25 @@ public class MainActivity extends Activity {
         }
     };
 
-    private final CameraDevice.StateCallback cameraStateCallback =
+    private final CameraDevice.StateCallback cameraCallback =
             new CameraDevice.StateCallback() {
 
         @Override
-        public void onOpened(@NonNull CameraDevice camera) {
+        public void onOpened(
+                @NonNull CameraDevice camera) {
 
             cameraOpening = false;
 
             if (!activityActive ||
-                    !isPreviewTextureAvailable) {
+                    !previewAvailable) {
 
                 camera.close();
+
                 return;
             }
 
             cameraDevice = camera;
-            isCameraOpened = true;
+            cameraOpened = true;
 
             createCameraSession(
                     camera,
@@ -251,20 +293,9 @@ public class MainActivity extends Activity {
         public void onDisconnected(
                 @NonNull CameraDevice camera) {
 
-            readiness.cancelStart();
-            readiness.setCameraReady(false);
-
-            maybeStopRecording();
-            camera.close();
-
-            cameraDevice = null;
-            isCameraOpened = false;
-            cameraOpening = false;
-            sessionReady = false;
-
-            displayStatus(
-                    "CAMERA DISCONNECTED",
-                    Color.RED);
+            handleCameraFailure(
+                    camera,
+                    "CAMERA DISCONNECTED");
         }
 
         @Override
@@ -272,49 +303,58 @@ public class MainActivity extends Activity {
                 @NonNull CameraDevice camera,
                 int error) {
 
-            readiness.cancelStart();
-            readiness.setCameraReady(false);
-
-            maybeStopRecording();
-            camera.close();
-
-            cameraDevice = null;
-            isCameraOpened = false;
-            cameraOpening = false;
-            sessionReady = false;
-
-            displayStatus(
-                    "CAMERA ERROR: " + error,
-                    Color.RED);
-
-            playWarningTone();
+            handleCameraFailure(
+                    camera,
+                    "CAMERA ERROR " + error);
         }
     };
 
-    private CamcorderProfile effectiveCamcorderProfile() {
+    private void handleCameraFailure(
+            CameraDevice camera,
+            String error) {
 
-        CaptureSettings captureSettings =
-                new CaptureSettings(
-                        PreferenceManager
-                                .getDefaultSharedPreferences(this));
+        readiness.cancelStart();
 
-        return captureSettings.getSupportedQualityProfile();
+        readiness.setCameraReady(false);
+
+        recorder.getSensorDataSaver()
+                .recordEvent(
+                        "CAMERA_FAILURE",
+                        error);
+
+        stopRecording();
+
+        camera.close();
+
+        cameraDevice = null;
+        cameraOpened = false;
+        cameraOpening = false;
+        sessionReady = false;
+
+        persistentError = error;
+
+        displayStatus(error, Color.RED);
+
+        playWarningTone();
     }
 
-    private void displayStatus(String status, int color) {
+    private void displayStatus(
+            String text,
+            int color) {
 
-        if (textViewElm327 != null) {
-
-            textViewElm327.setText(
-                    "ROADSCAN: " + status);
-
-            textViewElm327.setTextColor(color);
+        if (textViewElm327 == null) {
+            return;
         }
 
-        if (!status.equals(lastDisplayedStatus)) {
+        textViewElm327.setVisibility(View.VISIBLE);
 
-            lastDisplayedStatus = status;
-        }
+        textViewElm327.setText(
+                "ROADSCAN\n" + text);
+
+        textViewElm327.setTextColor(color);
+
+        textViewElm327.setBackgroundColor(
+                Color.argb(190, 0, 0, 0));
     }
 
     private void playStartTone() {
@@ -343,165 +383,148 @@ public class MainActivity extends Activity {
 
             toneGenerator.startTone(
                     ToneGenerator.TONE_PROP_NACK,
-                    400);
+                    500);
         }
     }
 
-    private void updateRecordingStatus() {
+    private String durationText(long milliseconds) {
 
-        long now = SystemClock.elapsedRealtimeNanos();
+        long seconds = milliseconds / 1000L;
 
-        boolean cameraFramesFresh =
+        return String.format(
+                Locale.US,
+                "%02d:%02d:%02d",
+                seconds / 3600,
+                (seconds % 3600) / 60,
+                seconds % 60);
+    }
+
+    private void updateSystemStatus() {
+
+        long nowNanos =
+                SystemClock.elapsedRealtimeNanos();
+
+        long nowMs =
+                SystemClock.elapsedRealtime();
+
+        boolean previewFresh =
                 lastPreviewFrameNanos > 0
-                && now - lastPreviewFrameNanos
+                && nowNanos - lastPreviewFrameNanos
                 <= FRAME_TIMEOUT_NS;
 
         readiness.setCameraReady(
-                isCameraOpened
+                cameraOpened
                 && sessionReady
-                && cameraFramesFresh);
+                && previewFresh);
 
-        if (storageDir.exists()) {
+        File spacePath =
+                storageDir.exists()
+                ? storageDir
+                : Environment
+                .getExternalStorageDirectory();
 
-            readiness.setFreeStorageBytes(
-                    storageDir.getUsableSpace());
+        readiness.setFreeStorageBytes(
+                spacePath.getUsableSpace());
 
-        } else {
-
-            readiness.setFreeStorageBytes(
-                    Environment
-                    .getExternalStorageDirectory()
-                    .getUsableSpace());
-        }
-
-        if (startingRecording) {
+        if (stoppingRecording) {
 
             displayStatus(
-                    "STARTING CAMERA",
-                    Color.YELLOW);
+                    "SAVING FILES",
+                    Color.CYAN);
 
             return;
         }
 
         if (recorder.isRecording()) {
 
-            if (!recordingConfirmed) {
+            updateRecordingHealth();
+
+            return;
+        }
+
+        if (startingRecording) {
+
+            if (nowMs - startRequestTimeMs
+                    > START_TIMEOUT_MS) {
+
+                startingRecording = false;
+
+                stopRecording();
+
+                persistentError =
+                        "RECORDING START TIMEOUT";
 
                 displayStatus(
-                        "WAITING FOR RECORDING FRAMES",
+                        persistentError,
+                        Color.RED);
+
+                playWarningTone();
+
+                restartPreview();
+
+            } else {
+
+                displayStatus(
+                        "STARTING CAMERA",
                         Color.YELLOW);
-
-                return;
             }
 
-            if (!cameraFramesFresh) {
+            return;
+        }
 
-                displayStatus(
-                        "WARNING: CAMERA PREVIEW LOST",
-                        Color.RED);
-
-                if (!warningActive) {
-                    playWarningTone();
-                }
-
-                warningActive = true;
-
-                return;
-            }
-
-            if (!readiness.isGpsReady()) {
-
-                displayStatus(
-                        "REC - WARNING: GPS LOST",
-                        Color.rgb(255, 165, 0));
-
-                if (!warningActive) {
-                    playWarningTone();
-                }
-
-                warningActive = true;
-
-                return;
-            }
-
-            if (!readiness.areSensorsReady()) {
-
-                displayStatus(
-                        "REC - SENSOR WARNING",
-                        Color.rgb(255, 165, 0));
-
-                if (!warningActive) {
-                    playWarningTone();
-                }
-
-                warningActive = true;
-
-                return;
-            }
-
-            if (!readiness.isStorageReady()) {
-
-                displayStatus(
-                        "REC - LOW STORAGE",
-                        Color.RED);
-
-                if (!warningActive) {
-                    playWarningTone();
-                }
-
-                warningActive = true;
-
-                return;
-            }
-
-            warningActive = false;
-
-            long elapsedSeconds =
-                    TimeUnit.NANOSECONDS.toSeconds(
-                            now - recordingStartNanos);
-
-            long hours = elapsedSeconds / 3600;
-            long minutes = (elapsedSeconds % 3600) / 60;
-            long seconds = elapsedSeconds % 60;
-
-            String duration = String.format(
-                    java.util.Locale.US,
-                    "%02d:%02d:%02d",
-                    hours,
-                    minutes,
-                    seconds);
+        if (!persistentError.isEmpty()) {
 
             displayStatus(
-                    "REC " + duration + " | GPS OK",
+                    persistentError,
                     Color.RED);
 
             return;
         }
 
-        if (readiness.shouldStart()) {
+        if (nowMs < resultDisplayUntilMs) {
 
-            readiness.cancelStart();
-            startActualRecording();
+            if (lastSaveSuccessful) {
+
+                displayStatus(
+                        "RECORDING SAVED",
+                        Color.GREEN);
+
+            } else {
+
+                displayStatus(
+                        "RECORDING INCOMPLETE",
+                        Color.RED);
+            }
 
             return;
         }
 
-        if (readiness.isStartRequested()) {
+        RecordingHealthMonitor monitor =
+                recorder.getHealthMonitor();
 
-            displayStatus(
-                    readiness.getStatus(),
-                    Color.YELLOW);
+        if (readiness.shouldStart()) {
+
+            readiness.cancelStart();
+
+            startActualRecording();
 
             return;
         }
 
         if (readiness.isReady()) {
 
+            monitor.setReady();
+
             displayStatus(
-                    "READY",
+                    String.format(
+                            Locale.US,
+                            "READY | GPS %.1f m",
+                            readiness.getGpsAccuracy()),
                     Color.GREEN);
 
         } else {
+
+            monitor.setWaiting();
 
             displayStatus(
                     readiness.getStatus(),
@@ -509,27 +532,218 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void requestStartRecording() {
+    private void updateRecordingHealth() {
 
-        if (!activityActive ||
-                recorder.isRecording() ||
-                startingRecording) {
+        recorder.updateHealth(
+                readiness.isGpsReady(),
+                readiness.getGpsAccuracy(),
+                readiness.areSensorsReady());
+
+        RecordingHealthMonitor monitor =
+                recorder.getHealthMonitor();
+
+        updateWarningEvents(
+                monitor.getWarnings());
+
+        if (startingRecording &&
+                SystemClock.elapsedRealtime()
+                - startRequestTimeMs
+                > START_TIMEOUT_MS) {
+
+            recorder.getSensorDataSaver()
+                    .recordEvent(
+                            "START_TIMEOUT",
+                            "Recording session not ready");
+
+            stopRecording();
+
+            persistentError =
+                    "START TIMEOUT - CHECK CAMERA";
+
+            playWarningTone();
+
+            restartPreview();
+
             return;
         }
+
+        RecordingHealthMonitor.State state =
+                monitor.getState();
+
+        if (state ==
+                RecordingHealthMonitor.State.ERROR) {
+
+            displayStatus(
+                    monitor.getStatusMessage(),
+                    Color.RED);
+
+            return;
+        }
+
+        if (state ==
+                RecordingHealthMonitor.State.WARNING) {
+
+            displayStatus(
+                    monitor.getStatusMessage()
+                    + "\n"
+                    + durationText(
+                            monitor.getDurationMs()),
+                    WARNING_COLOR);
+
+            return;
+        }
+
+        if (state ==
+                RecordingHealthMonitor.State.RECORDING) {
+
+            if (!recordingConfirmed) {
+
+                recordingConfirmed = true;
+
+                startingRecording = false;
+
+                playStartTone();
+
+                recorder.getSensorDataSaver()
+                        .recordEvent(
+                                "RECORDING_HEALTH_CONFIRMED",
+                                "Frames, sensor samples and file growth observed");
+
+                takePictureButton.setImageResource(
+                        R.mipmap.icon_rec_on);
+
+                Toast.makeText(
+                        this,
+                        "RoadScan: recording confirmed",
+                        Toast.LENGTH_SHORT).show();
+            }
+
+            float accuracy =
+                    monitor.getGpsAccuracyM();
+
+            String gpsText =
+                    Float.isNaN(accuracy)
+                    ? "--"
+                    : String.format(
+                            Locale.US,
+                            "%.1f m",
+                            accuracy);
+
+            float temperature =
+                    monitor.getBatteryTemperatureC();
+
+            String temperatureText =
+                    Float.isNaN(temperature)
+                    ? "--"
+                    : String.format(
+                            Locale.US,
+                            "%.1f C",
+                            temperature);
+
+            String healthText =
+                    String.format(
+                            Locale.US,
+                            "REC %s | %.1f FPS\n"
+                            + "GPS %s | Sensors %.0f/s\n"
+                            + "Video %.1f MB | Free %.2f GB\n"
+                            + "Battery %d%% | %s",
+                            durationText(
+                                    monitor.getDurationMs()),
+                            monitor.getActualFps(),
+                            gpsText,
+                            monitor.getSensorSamplesPerSecond(),
+                            monitor.getVideoBytes()
+                                    / 1048576.0,
+                            monitor.getFreeStorageBytes()
+                                    / 1073741824.0,
+                            monitor.getBatteryPercent(),
+                            temperatureText);
+
+            displayStatus(
+                    healthText,
+                    Color.RED);
+
+            return;
+        }
+
+        displayStatus(
+                "VERIFYING RECORDING\n"
+                + durationText(
+                        monitor.getDurationMs()),
+                Color.YELLOW);
+    }
+
+    private void updateWarningEvents(
+            List<String> warnings) {
+
+        Set<String> currentWarnings =
+                new HashSet<>(warnings);
+
+        boolean newWarning = false;
+
+        for (String warning : currentWarnings) {
+
+            if (!activeWarnings.contains(warning)) {
+
+                recorder.getSensorDataSaver()
+                        .recordEvent(
+                                "WARNING_STARTED",
+                                warning);
+
+                newWarning = true;
+            }
+        }
+
+        for (String warning : activeWarnings) {
+
+            if (!currentWarnings.contains(warning)) {
+
+                recorder.getSensorDataSaver()
+                        .recordEvent(
+                                "WARNING_ENDED",
+                                warning);
+            }
+        }
+
+        activeWarnings.clear();
+
+        activeWarnings.addAll(currentWarnings);
+
+        if (newWarning) {
+
+            playWarningTone();
+        }
+    }
+
+    private void requestStartRecording() {
+
+        if (!activityActive
+                || recorder.isRecording()
+                || startingRecording
+                || stoppingRecording) {
+
+            return;
+        }
+
+        persistentError = "";
+
+        resultDisplayUntilMs = 0;
 
         readiness.requestStart();
 
         settingsButton.setEnabled(false);
 
-        Toast.makeText(
-                this,
-                "Waiting for valid GPS and sensors",
-                Toast.LENGTH_SHORT).show();
+        maybeConnectSensors();
+        maybeConnectCamera();
 
-        updateRecordingStatus();
+        displayStatus(
+                "WAITING FOR VALID GPS AND SENSORS",
+                Color.YELLOW);
+
+        updateSystemStatus();
     }
 
-    private void cancelStartRecording() {
+    private void cancelStartRequest() {
 
         readiness.cancelStart();
 
@@ -544,14 +758,23 @@ public class MainActivity extends Activity {
                 Toast.LENGTH_SHORT).show();
     }
 
+    private CamcorderProfile effectiveCamcorderProfile() {
+
+        CaptureSettings settings =
+                new CaptureSettings(
+                        PreferenceManager
+                        .getDefaultSharedPreferences(this));
+
+        return settings.getSupportedQualityProfile();
+    }
+
     private void startActualRecording() {
 
-        if (!activityActive ||
-                !readiness.isReady() ||
-                startingRecording ||
-                recorder.isRecording() ||
-                cameraDevice == null ||
-                cameraCaptureSession == null) {
+        if (!activityActive
+                || !readiness.isReady()
+                || cameraDevice == null
+                || cameraCaptureSession == null
+                || recorder.isRecording()) {
 
             readiness.requestStart();
 
@@ -559,9 +782,17 @@ public class MainActivity extends Activity {
         }
 
         startingRecording = true;
+
         recordingConfirmed = false;
-        warningActive = false;
+
+        activeWarnings.clear();
+
+        startRequestTimeMs =
+                SystemClock.elapsedRealtime();
+
         sessionReady = false;
+
+        settingsButton.setEnabled(false);
 
         displayStatus(
                 "STARTING RECORDING",
@@ -570,76 +801,94 @@ public class MainActivity extends Activity {
         try {
 
             cameraCaptureSession.stopRepeating();
+
             cameraCaptureSession.close();
+
             cameraCaptureSession = null;
 
-            final int displayRotation =
+            int rotation =
                     getWindowManager()
                     .getDefaultDisplay()
                     .getRotation();
 
-            final Surface videoRecorderSurface =
+            Surface recorderSurface =
                     recorder.start(
                             effectiveCamcorderProfile(),
                             textViewFps,
                             textViewCamera,
-                            displayRotation,
+                            rotation,
                             getCameraCharacteristics());
 
             createCameraSession(
                     cameraDevice,
                     Collections.singletonList(
-                            videoRecorderSurface),
+                            recorderSurface),
                     recorder.getSensorDataSaver());
 
-        } catch (CameraAccessException |
-                 IOException |
-                 RuntimeException e) {
+        } catch (CameraAccessException
+                 | IOException
+                 | RuntimeException e) {
 
             startingRecording = false;
-            recordingConfirmed = false;
 
-            readiness.cancelStart();
+            stopRecording();
+
+            persistentError =
+                    "START ERROR: "
+                    + e.getMessage();
 
             displayStatus(
-                    "RECORDING START ERROR",
+                    persistentError,
                     Color.RED);
 
             playWarningTone();
 
-            maybeStopRecording();
-
-            Toast.makeText(
-                    this,
-                    String.valueOf(e.getMessage()),
-                    Toast.LENGTH_LONG).show();
-
-            if (cameraDevice != null &&
-                    activityActive) {
-
-                createCameraSession(
-                        cameraDevice,
-                        Collections.<Surface>emptyList(),
-                        null);
-            }
+            restartPreview();
         }
     }
 
-    private void maybeStopRecording() {
+    private void stopRecording() {
 
         readiness.cancelStart();
 
+        if (stoppingRecording) {
+            return;
+        }
+
+        boolean hadRecording =
+                recorder.isRecording();
+
+        boolean hadStart =
+                startingRecording;
+
         startingRecording = false;
+
         recordingConfirmed = false;
-        warningActive = false;
 
-        sessionGeneration++;
+        if (hadRecording || hadStart) {
 
-        if (recorder.isRecording()) {
+            sessionGeneration++;
+
+            sessionReady = false;
+        }
+
+        if (hadRecording) {
+
+            stoppingRecording = true;
 
             displayStatus(
                     "STOPPING - SAVING FILES",
                     Color.CYAN);
+
+            for (String warning : activeWarnings) {
+
+                recorder.getSensorDataSaver()
+                        .recordEvent(
+                                "WARNING_ACTIVE_AT_STOP",
+                                warning);
+            }
+
+            activeWarnings.clear();
 
             if (cameraCaptureSession != null) {
 
@@ -647,11 +896,12 @@ public class MainActivity extends Activity {
 
                     cameraCaptureSession.stopRepeating();
 
-                } catch (CameraAccessException |
-                         IllegalStateException e) {
+                } catch (CameraAccessException
+                         | RuntimeException ignored) {
                 }
 
                 cameraCaptureSession.close();
+
                 cameraCaptureSession = null;
             }
 
@@ -659,24 +909,35 @@ public class MainActivity extends Activity {
 
                 recorder.stop(this);
 
-                playStopTone();
+                lastSaveSuccessful =
+                        recorder.wasLastRecordingSaved();
 
-                Toast.makeText(
-                        this,
-                        "Recording stopped",
-                        Toast.LENGTH_LONG).show();
+                if (lastSaveSuccessful) {
+
+                    playStopTone();
+
+                } else {
+
+                    playWarningTone();
+                }
 
             } catch (RuntimeException e) {
 
-                displayStatus(
-                        "ERROR SAVING RECORDING",
-                        Color.RED);
+                lastSaveSuccessful = false;
+
+                persistentError =
+                        "SAVE ERROR: "
+                        + e.getMessage();
 
                 playWarningTone();
             }
+
+            resultDisplayUntilMs =
+                    SystemClock.elapsedRealtime()
+                    + 5000L;
         }
 
-        sessionReady = false;
+        stoppingRecording = false;
 
         if (takePictureButton != null) {
 
@@ -690,29 +951,42 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void restartPreview() {
+
+        if (activityActive
+                && previewAvailable
+                && cameraDevice != null) {
+
+            if (cameraCaptureSession != null) {
+
+                cameraCaptureSession.close();
+
+                cameraCaptureSession = null;
+            }
+
+            createCameraSession(
+                    cameraDevice,
+                    Collections.<Surface>emptyList(),
+                    null);
+        }
+    }
+
     private final View.OnClickListener recordButtonListener =
             new View.OnClickListener() {
 
         @Override
-        public void onClick(View v) {
+        public void onClick(View view) {
 
-            if (recorder.isRecording() ||
-                    startingRecording) {
+            if (recorder.isRecording()
+                    || startingRecording) {
 
-                maybeStopRecording();
+                stopRecording();
 
-                if (cameraDevice != null &&
-                        activityActive) {
-
-                    createCameraSession(
-                            cameraDevice,
-                            Collections.<Surface>emptyList(),
-                            null);
-                }
+                restartPreview();
 
             } else if (readiness.isStartRequested()) {
 
-                cancelStartRecording();
+                cancelStartRequest();
 
             } else {
 
@@ -722,7 +996,8 @@ public class MainActivity extends Activity {
     };
 
     @Override
-    protected void onCreate(Bundle savedInstanceState) {
+    protected void onCreate(
+            Bundle savedInstanceState) {
 
         super.onCreate(savedInstanceState);
 
@@ -739,9 +1014,10 @@ public class MainActivity extends Activity {
 
         try {
 
-            toneGenerator = new ToneGenerator(
-                    AudioManager.STREAM_MUSIC,
-                    80);
+            toneGenerator =
+                    new ToneGenerator(
+                            AudioManager.STREAM_MUSIC,
+                            80);
 
         } catch (RuntimeException e) {
 
@@ -794,7 +1070,8 @@ public class MainActivity extends Activity {
 
         imuTextUpdater =
                 new PreviewImuTextUpdater(
-                        TimeUnit.MILLISECONDS.toNanos(500),
+                        TimeUnit.MILLISECONDS
+                                .toNanos(500),
                         textViewIMU);
 
         takePictureButton.setOnClickListener(
@@ -804,11 +1081,12 @@ public class MainActivity extends Activity {
                 new View.OnClickListener() {
 
             @Override
-            public void onClick(View v) {
+            public void onClick(View view) {
 
-                if (!recorder.isRecording() &&
-                        !startingRecording &&
-                        !readiness.isStartRequested()) {
+                if (!recorder.isRecording()
+                        && !startingRecording
+                        && !stoppingRecording
+                        && !readiness.isStartRequested()) {
 
                     startActivity(
                             new Intent(
@@ -832,48 +1110,50 @@ public class MainActivity extends Activity {
 
         readiness.reset();
 
+        persistentError = "";
+
         lastPreviewFrameNanos = 0;
 
         videoPreviewTextureView
                 .setSurfaceTextureListener(
-                        textureStatusListener);
+                        textureListener);
 
-        isPreviewTextureAvailable =
+        previewAvailable =
                 videoPreviewTextureView.isAvailable();
 
-        List<String> lackingPermissions =
+        List<String> missingPermissions =
                 new LinkedList<>();
 
-        for (String permission : necessaryPermissions) {
+        for (String permission :
+                necessaryPermissions) {
 
             if (ContextCompat.checkSelfPermission(
                     this,
                     permission)
                     != PackageManager.PERMISSION_GRANTED) {
 
-                lackingPermissions.add(permission);
+                missingPermissions.add(permission);
             }
         }
 
-        if (!lackingPermissions.isEmpty()) {
+        if (!missingPermissions.isEmpty()) {
 
             ActivityCompat.requestPermissions(
                     this,
-                    lackingPermissions.toArray(
+                    missingPermissions.toArray(
                             new String[0]),
                     REQUEST_ALL_PERMISSIONS);
 
         } else {
 
-            maybeConnectAllSensors();
+            maybeConnectSensors();
+
             maybeConnectCamera();
         }
 
-        readinessHandler.removeCallbacks(
-                readinessMonitor);
+        mainHandler.removeCallbacks(healthTask);
 
-        readinessHandler.post(
-                readinessMonitor);
+        mainHandler.post(healthTask);
     }
 
     @Override
@@ -881,7 +1161,8 @@ public class MainActivity extends Activity {
 
         super.onResume();
 
-        maybeConnectAllSensors();
+        maybeConnectSensors();
+
         maybeConnectCamera();
     }
 
@@ -890,12 +1171,11 @@ public class MainActivity extends Activity {
 
         activityActive = false;
 
-        readinessHandler.removeCallbacks(
-                readinessMonitor);
+        mainHandler.removeCallbacks(healthTask);
 
         readiness.cancelStart();
 
-        maybeStopRecording();
+        stopRecording();
 
         disconnectSensors();
 
@@ -909,11 +1189,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
 
-        readinessHandler.removeCallbacksAndMessages(null);
+        mainHandler.removeCallbacksAndMessages(null);
 
         if (toneGenerator != null) {
 
             toneGenerator.release();
+
             toneGenerator = null;
         }
 
@@ -931,123 +1212,151 @@ public class MainActivity extends Activity {
                 permissions,
                 grantResults);
 
-        if (requestCode == REQUEST_ALL_PERMISSIONS) {
-
-            if (!isHaveAllPermissions()) {
-
-                displayStatus(
-                        "PERMISSIONS REQUIRED",
-                        Color.RED);
-
-                return;
-            }
-
-            maybeConnectAllSensors();
-            maybeConnectCamera();
-        }
-    }
-
-    private synchronized void maybeConnectAllSensors() {
-
-        if (!activityActive ||
-                sensorsConnected ||
-                !isHaveAllPermissions()) {
+        if (requestCode != REQUEST_ALL_PERMISSIONS) {
             return;
         }
 
-        SensorDataSaver dataSaver =
+        if (!hasAllPermissions()) {
+
+            persistentError =
+                    "CAMERA, LOCATION AND STORAGE PERMISSIONS REQUIRED";
+
+            displayStatus(
+                    persistentError,
+                    Color.RED);
+
+            return;
+        }
+
+        persistentError = "";
+
+        maybeConnectSensors();
+
+        maybeConnectCamera();
+    }
+
+    private boolean hasAllPermissions() {
+
+        for (String permission :
+                necessaryPermissions) {
+
+            if (ContextCompat.checkSelfPermission(
+                    this,
+                    permission)
+                    != PackageManager.PERMISSION_GRANTED) {
+
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private synchronized void maybeConnectSensors() {
+
+        if (!activityActive
+                || sensorsConnected
+                || !hasAllPermissions()) {
+
+            return;
+        }
+
+        SensorDataSaver saver =
                 recorder.getSensorDataSaver();
 
-        SensorManager sm =
+        SensorManager manager =
                 (SensorManager) getSystemService(
                         Context.SENSOR_SERVICE);
 
-        if (sm != null) {
+        if (manager != null) {
 
             int[] requiredTypes = {
-                Sensor.TYPE_ACCELEROMETER,
-                Sensor.TYPE_GYROSCOPE
+                    Sensor.TYPE_ACCELEROMETER,
+                    Sensor.TYPE_GYROSCOPE
             };
 
             for (int type : requiredTypes) {
 
-                Sensor sensor = sm.getDefaultSensor(type);
+                Sensor sensor =
+                        manager.getDefaultSensor(type);
 
-                if (sensor != null) {
-
-                    readiness.requireSensor(type);
-
-                    sm.registerListener(
-                            readinessSensorListener,
-                            sensor,
-                            SensorManager.SENSOR_DELAY_GAME);
-
-                    sm.registerListener(
-                            dataSaver,
-                            sensor,
-                            SensorManager.SENSOR_DELAY_FASTEST);
-
-                    sm.registerListener(
-                            imuTextUpdater,
-                            sensor,
-                            SensorManager.SENSOR_DELAY_NORMAL);
+                if (sensor == null) {
+                    continue;
                 }
+
+                readiness.requireSensor(type);
+
+                manager.registerListener(
+                        readinessSensorListener,
+                        sensor,
+                        SensorManager.SENSOR_DELAY_GAME);
+
+                manager.registerListener(
+                        saver,
+                        sensor,
+                        10000);
+
+                manager.registerListener(
+                        imuTextUpdater,
+                        sensor,
+                        SensorManager.SENSOR_DELAY_NORMAL);
             }
 
-            SharedPreferences prefs =
+            SharedPreferences preferences =
                     PreferenceManager
                     .getDefaultSharedPreferences(this);
 
-            if (prefs.getBoolean(
+            if (preferences.getBoolean(
                     PREF_LOG_PRESSURES,
                     false)) {
 
                 Sensor pressure =
-                        sm.getDefaultSensor(
+                        manager.getDefaultSensor(
                                 Sensor.TYPE_PRESSURE);
 
                 if (pressure != null) {
 
-                    sm.registerListener(
-                            dataSaver,
+                    manager.registerListener(
+                            saver,
                             pressure,
                             SensorManager.SENSOR_DELAY_NORMAL);
                 }
             }
         }
 
-        LocationManager lm = getLocationManager();
+        LocationManager locationManager =
+                getLocationManager();
 
-        if (lm != null) {
+        if (locationManager != null) {
 
             try {
 
-                lm.requestLocationUpdates(
+                locationManager.requestLocationUpdates(
                         LocationManager.GPS_PROVIDER,
                         0L,
                         0.0f,
                         readinessLocationListener);
 
-                lm.requestLocationUpdates(
+                locationManager.requestLocationUpdates(
                         LocationManager.GPS_PROVIDER,
                         0L,
                         0.0f,
-                        dataSaver);
+                        saver);
 
-                lm.requestLocationUpdates(
+                locationManager.requestLocationUpdates(
                         LocationManager.GPS_PROVIDER,
                         500L,
                         0.0f,
                         coordinatesTextUpdater);
 
-                lm.registerGnssStatusCallback(
-                        dataSaver.gpsStatusSaver);
+                locationManager.registerGnssStatusCallback(
+                        saver.gpsStatusSaver);
 
-                lm.registerGnssStatusCallback(
+                locationManager.registerGnssStatusCallback(
                         gpsStatusTextUpdater);
 
-            } catch (SecurityException |
-                     IllegalArgumentException e) {
+            } catch (SecurityException
+                     | IllegalArgumentException e) {
 
                 readiness.resetGps();
 
@@ -1062,37 +1371,46 @@ public class MainActivity extends Activity {
 
     private synchronized void disconnectSensors() {
 
-        SensorManager sm =
+        SensorManager manager =
                 (SensorManager) getSystemService(
                         Context.SENSOR_SERVICE);
 
-        SensorDataSaver dataSaver =
+        SensorDataSaver saver =
                 recorder.getSensorDataSaver();
 
-        if (sm != null) {
+        if (manager != null) {
 
-            sm.unregisterListener(dataSaver);
-            sm.unregisterListener(imuTextUpdater);
-            sm.unregisterListener(readinessSensorListener);
+            manager.unregisterListener(
+                    readinessSensorListener);
+
+            manager.unregisterListener(saver);
+
+            manager.unregisterListener(
+                    imuTextUpdater);
         }
 
-        LocationManager lm = getLocationManager();
+        LocationManager locationManager =
+                getLocationManager();
 
-        if (lm != null) {
+        if (locationManager != null) {
 
             try {
 
-                lm.removeUpdates(dataSaver);
-                lm.removeUpdates(coordinatesTextUpdater);
-                lm.removeUpdates(readinessLocationListener);
+                locationManager.removeUpdates(
+                        readinessLocationListener);
 
-                lm.unregisterGnssStatusCallback(
+                locationManager.removeUpdates(saver);
+
+                locationManager.removeUpdates(
+                        coordinatesTextUpdater);
+
+                locationManager.unregisterGnssStatusCallback(
+                        saver.gpsStatusSaver);
+
+                locationManager.unregisterGnssStatusCallback(
                         gpsStatusTextUpdater);
 
-                lm.unregisterGnssStatusCallback(
-                        dataSaver.gpsStatusSaver);
-
-            } catch (RuntimeException e) {
+            } catch (RuntimeException ignored) {
             }
         }
 
@@ -1101,67 +1419,70 @@ public class MainActivity extends Activity {
 
     private synchronized void maybeConnectCamera() {
 
-        if (!activityActive ||
-                isCameraOpened ||
-                cameraOpening ||
-                !isPreviewTextureAvailable ||
-                !isHaveAllPermissions()) {
+        if (!activityActive
+                || cameraOpened
+                || cameraOpening
+                || !previewAvailable
+                || !hasAllPermissions()) {
 
             return;
         }
 
         try {
 
-            CameraManager cameraManager =
+            CameraManager manager =
                     (CameraManager) getSystemService(
                             Context.CAMERA_SERVICE);
 
             String[] cameraIds =
-                    cameraManager.getCameraIdList();
+                    manager.getCameraIdList();
 
             if (cameraIds.length == 0) {
 
-                displayStatus(
-                        "NO CAMERA FOUND",
-                        Color.RED);
+                persistentError =
+                        "NO CAMERA FOUND";
 
                 return;
             }
 
-            String selectedCamera = cameraIds[0];
+            String selectedCamera =
+                    cameraIds[0];
 
             for (String id : cameraIds) {
 
                 CameraCharacteristics characteristics =
-                        cameraManager.getCameraCharacteristics(id);
+                        manager.getCameraCharacteristics(id);
 
-                Integer facing = characteristics.get(
-                        CameraCharacteristics.LENS_FACING);
+                Integer facing =
+                        characteristics.get(
+                                CameraCharacteristics
+                                        .LENS_FACING);
 
-                if (facing != null &&
-                        facing ==
-                        CameraCharacteristics.LENS_FACING_BACK) {
+                if (facing != null
+                        && facing ==
+                        CameraCharacteristics
+                                .LENS_FACING_BACK) {
 
                     selectedCamera = id;
+
                     break;
                 }
             }
 
             cameraOpening = true;
 
-            cameraManager.openCamera(
+            manager.openCamera(
                     selectedCamera,
-                    cameraStateCallback,
-                    readinessHandler);
+                    cameraCallback,
+                    mainHandler);
 
-        } catch (CameraAccessException |
-                 SecurityException e) {
+        } catch (CameraAccessException
+                 | RuntimeException e) {
 
             cameraOpening = false;
 
-            displayStatus(
-                    "CAMERA CONNECTION ERROR",
-                    Color.RED);
+            persistentError =
+                    "CAMERA CONNECTION ERROR";
         }
     }
 
@@ -1176,68 +1497,55 @@ public class MainActivity extends Activity {
         if (cameraCaptureSession != null) {
 
             cameraCaptureSession.close();
+
             cameraCaptureSession = null;
         }
 
         if (cameraDevice != null) {
 
             cameraDevice.close();
+
             cameraDevice = null;
         }
 
-        isCameraOpened = false;
+        cameraOpened = false;
+
         cameraOpening = false;
+
         lastPreviewFrameNanos = 0;
-    }
-
-    private boolean isHaveAllPermissions() {
-
-        for (String permission : necessaryPermissions) {
-
-            if (ContextCompat.checkSelfPermission(
-                    this,
-                    permission)
-                    != PackageManager.PERMISSION_GRANTED) {
-
-                return false;
-            }
-        }
-
-        return true;
     }
 
     protected void createCameraSession(
             @NonNull CameraDevice camera,
-            @NonNull Collection<Surface> nonPreviewSurfaces,
-            final @Nullable CameraCaptureSession.CaptureCallback
+            @NonNull Collection<Surface> extraSurfaces,
+            final @Nullable
+            CameraCaptureSession.CaptureCallback
                     captureListener) {
 
-        final SurfaceTexture texture =
+        SurfaceTexture texture =
                 videoPreviewTextureView.getSurfaceTexture();
 
         if (texture == null) {
 
-            startingRecording = false;
+            stopRecording();
 
-            maybeStopRecording();
-
-            displayStatus(
-                    "PREVIEW UNAVAILABLE",
-                    Color.RED);
+            persistentError =
+                    "PREVIEW UNAVAILABLE";
 
             return;
         }
 
-        final long generation = ++sessionGeneration;
+        final long generation =
+                ++sessionGeneration;
 
         final boolean recordingSession =
-                !nonPreviewSurfaces.isEmpty();
+                !extraSurfaces.isEmpty();
 
         sessionReady = false;
 
         try {
 
-            final CamcorderProfile profile =
+            CamcorderProfile profile =
                     effectiveCamcorderProfile();
 
             texture.setDefaultBufferSize(
@@ -1249,18 +1557,21 @@ public class MainActivity extends Activity {
                     videoPreviewTextureView.getWidth(),
                     videoPreviewTextureView.getHeight());
 
-            final List<Surface> surfaces =
-                    new LinkedList<>(nonPreviewSurfaces);
+            List<Surface> surfaces =
+                    new LinkedList<>(extraSurfaces);
 
-            surfaces.add(new Surface(texture));
+            final Surface previewSurface =
+                    new Surface(texture);
 
-            CaptureSettings captureSettings =
+            surfaces.add(previewSurface);
+
+            CaptureSettings settings =
                     new CaptureSettings(
                             PreferenceManager
                             .getDefaultSharedPreferences(this));
 
-            final CaptureRequest.Builder requestBuilder =
-                    captureSettings.makeCaptureRequestBuilder(
+            final CaptureRequest.Builder builder =
+                    settings.makeCaptureRequestBuilder(
                             camera,
                             surfaces,
                             getWindowManager()
@@ -1274,8 +1585,8 @@ public class MainActivity extends Activity {
                 public void onConfigured(
                         @NonNull CameraCaptureSession session) {
 
-                    if (!activityActive ||
-                            generation != sessionGeneration) {
+                    if (!activityActive
+                            || generation != sessionGeneration) {
 
                         session.close();
 
@@ -1287,44 +1598,37 @@ public class MainActivity extends Activity {
                         cameraCaptureSession = session;
 
                         session.setRepeatingRequest(
-                                requestBuilder.build(),
+                                builder.build(),
                                 captureListener,
-                                readinessHandler);
+                                mainHandler);
 
                         sessionReady = true;
 
                         if (recordingSession) {
 
                             startingRecording = false;
-                            recordingConfirmed = true;
 
-                            recordingStartNanos =
-                                    SystemClock
-                                    .elapsedRealtimeNanos();
-
-                            takePictureButton.setImageResource(
-                                    R.mipmap.icon_rec_on);
+                            recordingConfirmed = false;
 
                             settingsButton.setEnabled(false);
 
-                            playStartTone();
+                            displayStatus(
+                                    "VERIFYING RECORDING",
+                                    Color.YELLOW);
 
-                            Toast.makeText(
-                                    MainActivity.this,
-                                    "RoadScan recording started",
-                                    Toast.LENGTH_SHORT).show();
+                            recorder.getSensorDataSaver()
+                                    .recordEvent(
+                                            "CAPTURE_SESSION_CONFIGURED",
+                                            "Waiting for recording health confirmation");
                         }
 
-                    } catch (CameraAccessException |
-                             IllegalStateException e) {
+                    } catch (CameraAccessException
+                             | RuntimeException e) {
 
-                        startingRecording = false;
+                        stopRecording();
 
-                        maybeStopRecording();
-
-                        displayStatus(
-                                "CAPTURE SESSION ERROR",
-                                Color.RED);
+                        persistentError =
+                                "CAPTURE SESSION ERROR";
 
                         playWarningTone();
                     }
@@ -1340,47 +1644,48 @@ public class MainActivity extends Activity {
                         return;
                     }
 
-                    sessionReady = false;
-                    startingRecording = false;
+                    stopRecording();
 
-                    maybeStopRecording();
-
-                    displayStatus(
-                            "CAMERA CONFIGURATION FAILED",
-                            Color.RED);
+                    persistentError =
+                            "CAMERA CONFIGURATION FAILED";
 
                     playWarningTone();
+                }
+
+                @Override
+                public void onClosed(
+                        @NonNull CameraCaptureSession session) {
+
+                    previewSurface.release();
                 }
             };
 
             camera.createCaptureSession(
                     surfaces,
                     callback,
-                    readinessHandler);
+                    mainHandler);
 
-        } catch (CameraAccessException |
-                 RuntimeException e) {
+        } catch (CameraAccessException
+                 | RuntimeException e) {
 
-            startingRecording = false;
+            stopRecording();
 
-            maybeStopRecording();
-
-            displayStatus(
-                    "SESSION CREATION ERROR",
-                    Color.RED);
+            persistentError =
+                    "SESSION CREATION ERROR";
 
             playWarningTone();
         }
     }
 
-    private CameraCharacteristics getCameraCharacteristics()
+    private CameraCharacteristics
+            getCameraCharacteristics()
             throws CameraAccessException {
 
-        CameraManager cameraManager =
+        CameraManager manager =
                 (CameraManager) getSystemService(
                         Context.CAMERA_SERVICE);
 
-        return cameraManager.getCameraCharacteristics(
+        return manager.getCameraCharacteristics(
                 cameraDevice.getId());
     }
 
@@ -1389,35 +1694,39 @@ public class MainActivity extends Activity {
             int viewWidth,
             int viewHeight) {
 
-        final int rotation =
+        if (viewWidth <= 0 || viewHeight <= 0) {
+            return;
+        }
+
+        int rotation =
                 getWindowManager()
                 .getDefaultDisplay()
                 .getRotation();
 
-        final Matrix transform = new Matrix();
+        Matrix transform = new Matrix();
 
-        final RectF viewRect =
+        RectF viewRect =
                 new RectF(
                         0,
                         0,
                         viewWidth,
                         viewHeight);
 
-        final RectF bufferRect =
+        RectF bufferRect =
                 new RectF(
                         0,
                         0,
                         profile.videoFrameHeight,
                         profile.videoFrameWidth);
 
-        if (rotation == Surface.ROTATION_90 ||
-                rotation == Surface.ROTATION_270) {
+        if (rotation == Surface.ROTATION_90
+                || rotation == Surface.ROTATION_270) {
 
             bufferRect.offset(
-                    viewRect.centerX() -
-                            bufferRect.centerX(),
-                    viewRect.centerY() -
-                            bufferRect.centerY());
+                    viewRect.centerX()
+                            - bufferRect.centerX(),
+                    viewRect.centerY()
+                            - bufferRect.centerY());
 
             transform.setRectToRect(
                     viewRect,
@@ -1425,10 +1734,10 @@ public class MainActivity extends Activity {
                     Matrix.ScaleToFit.FILL);
 
             float scale = Math.max(
-                    (float) viewHeight /
-                            profile.videoFrameHeight,
-                    (float) viewWidth /
-                            profile.videoFrameWidth);
+                    (float) viewHeight
+                            / profile.videoFrameHeight,
+                    (float) viewWidth
+                            / profile.videoFrameWidth);
 
             transform.postScale(
                     scale,
@@ -1441,7 +1750,8 @@ public class MainActivity extends Activity {
                     viewRect.centerX(),
                     viewRect.centerY());
 
-        } else if (rotation == Surface.ROTATION_180) {
+        } else if (rotation ==
+                Surface.ROTATION_180) {
 
             transform.postRotate(
                     180,
@@ -1449,12 +1759,14 @@ public class MainActivity extends Activity {
                     viewRect.centerY());
         }
 
-        videoPreviewTextureView.setTransform(transform);
+        videoPreviewTextureView.setTransform(
+                transform);
     }
 
     private LocationManager getLocationManager() {
 
-        return (LocationManager) getSystemService(
-                LOCATION_SERVICE);
+        return (LocationManager)
+                getSystemService(
+                        LOCATION_SERVICE);
     }
 }
