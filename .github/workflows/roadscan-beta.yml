@@ -518,7 +518,14 @@ jobs:
                       check(calls.get()==1);
                       check(request(base,"/snapshot",token,"GET")==503);
                   }
-                  System.out.println("RemoteSelfTest passed (8 assertions)");
+                  try(RoadScanRemote r=new RoadScanRemote(ip,new RoadScanRemote.Controller(){public String status(){return "{\"state\":\"WAITING\"}";}public byte[] snapshot(){return new byte[]{1};}public void command(String n){calls.incrementAndGet();}public boolean allowStart(){return false;}public boolean allowSnapshot(){return false;}})){
+                      String[] parts=r.url().split("#");String base=parts[0].substring(0,parts[0].length()-1),token=parts[1];
+                      check(request(base,"/start",token,"POST")==404);
+                      check(request(base,"/snapshot",token,"GET")==503);
+                      check(request(base,"/stop",token,"POST")==202);
+                      check(calls.get()==2);
+                  }
+                  System.out.println("RemoteSelfTest passed (12 assertions)");
               }
           }
           ROADSCAN_END_FILE
@@ -639,6 +646,427 @@ jobs:
           ROADSCAN_END_FILE
           python3 -m py_compile mobile/android/roadscan-tools/roadscan-overlay.py
           python3 "$RUNNER_TEMP/roadscan-beta/apply_beta.py" .
+          cat > "$RUNNER_TEMP/roadscan-beta/rs9_patch.py" <<'ROADSCAN_BETA9_END'
+          from pathlib import Path
+          import sys
+          root=Path(sys.argv[1])
+          app=root/'app'; j=app/'src/main/java/ru/pilotguru/recorder'
+          def edit(path,pairs):
+              s=path.read_text(encoding='utf-8')
+              for a,b in pairs:
+                  if s.count(a)!=1: raise RuntimeError(f'{path.name}: expected one match {a[:100]!r}, got {s.count(a)}')
+                  s=s.replace(a,b,1)
+              path.write_text(s,encoding='utf-8')
+          edit(j/'SensorDataSaver.java',[
+           ('private final Activity parentActivity;', 'private final Context parentActivity;'),
+           ('@NonNull Activity parentActivity)', '@NonNull Context parentActivity)'),
+           ('parentActivity.runOnUiThread(', 'new android.os.Handler(android.os.Looper.getMainLooper()).post('),
+           ('fpsTextUpdater\n                        .setCurrentFrameNanosMaybeUpdate(', 'if (fpsTextUpdater != null) fpsTextUpdater\n                        .setCurrentFrameNanosMaybeUpdate('),
+           ('cameraInfoIntervalUpdater.maybeUpdate(', 'if (cameraInfoIntervalUpdater != null) cameraInfoIntervalUpdater.maybeUpdate('),
+           ('cameraInfoIntervalUpdater =\n                    new CameraInfoIntervalUpdater(', 'cameraInfoIntervalUpdater = textViewCamera == null ? null :\n                    new CameraInfoIntervalUpdater('),
+           ('fpsTextUpdater =\n                    new FpsTextUpdater(', 'fpsTextUpdater = textViewFps == null ? null :\n                    new FpsTextUpdater('),
+          ])
+          edit(j/'SensorAndVideoRecorder.java',[
+           ('private final Activity parentActivity;', 'private final Context parentActivity;'),
+           ('@NonNull Activity parentActivity,', '@NonNull Context parentActivity,'),
+          ])
+          edit(j/'MainActivity.java',[
+           ('    private void remoteOptions() {', '''    private boolean backgroundWasActive;
+              private static final int BACKGROUND_NOTIFICATION_PERMISSION = 202;
+              private void startBackgroundMode(boolean dashboard) {
+                  if (RoadScanBackgroundService.active || !activityActive || recorder.isRecording() || startingRecording || readiness.isStartRequested() || exportBusy || exportSession != null) {
+                      Toast.makeText(this, "Stop or cancel the current operation first", Toast.LENGTH_SHORT).show(); return;
+                  }
+                  if (!hasAllPermissions()) { Toast.makeText(this, "Camera and precise location permissions required", Toast.LENGTH_LONG).show(); return; }
+                  if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, BACKGROUND_NOTIFICATION_PERMISSION);
+                      Toast.makeText(this, "Allow notifications, then select background mode again", Toast.LENGTH_LONG).show(); return;
+                  }
+                  closeRemote();
+                  disconnectSensors();
+                  closeCamera();
+                  RoadScanBackgroundService.active = true;
+                  RoadScanBackgroundService.status = "STARTING BACKGROUND CAPTURE";
+                  backgroundWasActive = true;
+                  Intent intent = new Intent(this, RoadScanBackgroundService.class).setAction(RoadScanBackgroundService.START).putExtra(RoadScanBackgroundService.EXTRA_REMOTE, dashboard);
+                  try {
+                      if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(intent); else startService(intent);
+                  } catch (RuntimeException e) {
+                      RoadScanBackgroundService.active = false;
+                      RoadScanBackgroundService.status = "SERVICE START ERROR: " + e.getMessage();
+                  }
+              }
+              private void stopBackgroundMode() {
+                  try { startService(new Intent(this, RoadScanBackgroundService.class).setAction(RoadScanBackgroundService.STOP)); }
+                  catch (RuntimeException e) { Toast.makeText(this, "Use STOP in the recording notification", Toast.LENGTH_LONG).show(); }
+              }
+              private void backgroundOptions() {
+                  String url = RoadScanBackgroundService.dashboardUrl;
+                  android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this).setTitle("Background recording")
+                      .setMessage(RoadScanBackgroundService.status + (url.isEmpty() ? "" : "\\n" + url))
+                      .setPositiveButton("STOP", (d,w) -> stopBackgroundMode()).setNegativeButton("Close", null);
+                  if (url.startsWith("http://")) b.setNeutralButton("Copy dashboard link", (d,w) -> {
+                      android.content.ClipboardManager c = (android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                      c.setPrimaryClip(android.content.ClipData.newPlainText("RoadScan", url));
+                  });
+                  b.show();
+              }
+              private void remoteOptions() {
+                  if (RoadScanBackgroundService.active) { backgroundOptions(); return; }'''),
+           ('"Language / زبان"};','"Language / زبان", "Background recording", "Background recording + local dashboard"};'),
+           ('if (which == 0) {','''if (which == 8 || which == 9) {
+                                  final boolean dashboard = which == 9;
+                                  new android.app.AlertDialog.Builder(MainActivity.this).setTitle("Background capture")
+                                      .setMessage("Camera and location recording can continue with the screen off. Stop using the notification or app. " + (dashboard ? "The optional dashboard uses unencrypted trusted local Wi-Fi, with status and stop only; no camera preview." : "No network access is enabled."))
+                                      .setPositiveButton("Start", (d,w) -> startBackgroundMode(dashboard)).setNegativeButton("Cancel", null).show();
+                              } else if (which == 0) {'''),
+           ('    private void updateSystemStatus() {','''    private void updateSystemStatus() {
+                  if (RoadScanBackgroundService.active) {
+                      backgroundWasActive = true;
+                      displayStatus(RoadScanBackgroundService.status + "\\nBackground mode: press record button to stop", WARNING_COLOR);
+                      takePictureButton.setImageResource(RoadScanBackgroundService.recordingConfirmed ? R.mipmap.icon_rec_on : R.mipmap.icon_rec);
+                      settingsButton.setEnabled(true);
+                      return;
+                  }
+                  if (backgroundWasActive) {
+                      backgroundWasActive = false;
+                      takePictureButton.setImageResource(R.mipmap.icon_rec);
+                      persistentError = "";
+                      String result = RoadScanBackgroundService.status;
+                      Toast.makeText(this, result, Toast.LENGTH_LONG).show();
+                      readiness.reset();
+                      maybeConnectSensors();
+                      mainHandler.postDelayed(() -> { if (activityActive && !RoadScanBackgroundService.active) maybeConnectCamera(); }, 600);
+                  }'''),
+           ('    private void requestStartRecording() {','    private void requestStartRecording() {\n        if (RoadScanBackgroundService.active) return;'),
+           ('    private void exportLatestSession() {','    private void exportLatestSession() {\n        if (RoadScanBackgroundService.active) { Toast.makeText(this, "Stop background recording first", Toast.LENGTH_SHORT).show(); return; }'),
+           ('    private synchronized void maybeConnectSensors() {','    private synchronized void maybeConnectSensors() {\n        if (RoadScanBackgroundService.active) return;'),
+           ('    private synchronized void maybeConnectCamera() {','    private synchronized void maybeConnectCamera() {\n        if (RoadScanBackgroundService.active) return;'),
+           ('if (!activityActive ||\n                    !previewAvailable)', 'if (!activityActive || RoadScanBackgroundService.active ||\n                    !previewAvailable)'),
+           ('    private void startActualRecording() {','    private void startActualRecording() {\n        if (RoadScanBackgroundService.active) return;'),
+           ('public void onClick(View view) {\n\n            if (recorder.isRecording()', 'public void onClick(View view) {\n            if (RoadScanBackgroundService.active) { stopBackgroundMode(); return; }\n\n            if (recorder.isRecording()'),
+           ('if (!recorder.isRecording()\n                        && !startingRecording', 'if (!RoadScanBackgroundService.active && !recorder.isRecording()\n                        && !startingRecording'),
+          ])
+          edit(j/'RoadScanRemote.java', [
+           ('        void command(String name);', '        void command(String name);\n        default boolean allowStart() { return true; }\n        default boolean allowSnapshot() { return true; }'),
+           ('HTML.getBytes(StandardCharsets.UTF_8)', 'page().getBytes(StandardCharsets.UTF_8)'),
+           ('byte[] jpeg = controller.snapshot();', 'byte[] jpeg = controller.allowSnapshot() ? controller.snapshot() : null;'),
+           ('if (closed) { send(socket, 503,', 'if ("/start".equals(path) && !controller.allowStart()) { send(socket, 404, "text/plain", new byte[0]); return; }\n                    if (closed) { send(socket, 503,'),
+           ('    private static final String HTML =', '''    private String page() {
+                  String page = HTML;
+                  if (!controller.allowStart()) page = page.replace("<button onclick=cmd('start')>START</button>", "");
+                  if (!controller.allowSnapshot()) page = page.replace("<input type=checkbox id=preview>", "<input type=checkbox id=preview disabled>");
+                  return page;
+              }
+              private static final String HTML ='''),
+          ])
+          edit(app/'src/main/AndroidManifest.xml',[
+           ('    <uses-permission android:name="android.permission.CAMERA" />','''    <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />'''),
+           ('    </application>','''        <service android:name=".RoadScanBackgroundService" android:exported="false"
+                      android:foregroundServiceType="camera|location" android:stopWithTask="false" />
+              </application>'''),
+          ])
+          edit(app/'build.gradle', [('versionName "1.0-beta8"','versionName "1.0-beta9"'),('versionCode 17','versionCode 18')])
+          (j/'RoadScanBackgroundService.java').write_bytes(Path(__file__).with_name('RoadScanBackgroundService.java').read_bytes())
+          print('Beta 9 background service overlay applied')
+          ROADSCAN_BETA9_END
+          cat > "$RUNNER_TEMP/roadscan-beta/RoadScanBackgroundService.java" <<'ROADSCAN_BETA9_END'
+          package ru.pilotguru.recorder;
+          
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.graphics.ImageFormat;
+          import android.hardware.*;
+          import android.hardware.camera2.*;
+          import android.hardware.camera2.params.StreamConfigurationMap;
+          import android.location.*;
+          import android.media.*;
+          import android.os.*;
+          import android.preference.PreferenceManager;
+          import android.util.Size;
+          import android.view.Surface;
+          import java.io.File;
+          import java.util.*;
+          
+          /** Explicitly started while the app is visible. Owns its camera and sensors independently. */
+          public final class RoadScanBackgroundService extends Service implements SensorEventListener, LocationListener {
+              static final String START = "ru.pilotguru.recorder.BACKGROUND_START";
+              static final String STOP = "ru.pilotguru.recorder.BACKGROUND_STOP";
+              static final String EXTRA_REMOTE = "remote";
+              private static final String CHANNEL = "roadscan_recording";
+              private static final int NOTIFICATION = 901;
+              static volatile boolean active;
+              static volatile boolean recordingConfirmed;
+              static volatile String status = "IDLE";
+              static volatile String dashboardUrl = "";
+              private volatile String json = "{\"state\":\"WAITING\"}";
+              private HandlerThread thread;
+              private Handler worker;
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final RecordingReadiness readiness = new RecordingReadiness();
+              private final Set<String> warnings = new HashSet<>();
+              private SensorAndVideoRecorder recorder;
+              private SensorManager sensors;
+              private LocationManager locations;
+              private CameraManager cameras;
+              private CameraDevice camera;
+              private CameraCaptureSession session;
+              private ImageReader reader;
+              private CameraCharacteristics characteristics;
+              private CamcorderProfile profile;
+              private PowerManager.WakeLock wake;
+              private RoadScanRemote remote;
+              private File storage;
+              private volatile boolean closing;
+              private boolean started, configured, opening, startingCapture;
+              private long openDeadline, lastFrame, captureDeadline;
+              private int generation;
+              private ToneGenerator tone;
+              private boolean confirmed;
+          
+              @Override public IBinder onBind(Intent intent) { return null; }
+              @Override public void onCreate() {
+                  super.onCreate();
+                  thread = new HandlerThread("RoadScanBackground");
+                  thread.start();
+                  worker = new Handler(thread.getLooper());
+              }
+              @Override public int onStartCommand(Intent intent, int flags, int id) {
+                  if (intent == null || STOP.equals(intent.getAction())) {
+                      if (worker != null) worker.post(() -> finish("USER_STOP", false));
+                      return START_NOT_STICKY;
+                  }
+                  if (!START.equals(intent.getAction()) || started) return START_NOT_STICKY;
+                  started = true;
+                  active = true;
+                  recordingConfirmed = false;
+                  status = "STARTING BACKGROUND CAPTURE";
+                  dashboardUrl = "";
+                  try {
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          NotificationChannel c = new NotificationChannel(CHANNEL, "RoadScan recording", NotificationManager.IMPORTANCE_LOW);
+                          getSystemService(NotificationManager.class).createNotificationChannel(c);
+                      }
+                      startForeground(NOTIFICATION, notification(status));
+                  } catch (RuntimeException e) {
+                      status = "ERROR: cannot start foreground service";
+                      active = false;
+                      closing = true;
+                      thread.quitSafely();
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  final boolean useRemote = intent.getBooleanExtra(EXTRA_REMOTE, false);
+                  worker.post(() -> initialize(useRemote));
+                  return START_NOT_STICKY;
+              }
+              private Notification notification(String message) {
+                  PendingIntent open = PendingIntent.getActivity(this, 1, new Intent(this, MainActivity.class)
+                          .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                  PendingIntent stop = PendingIntent.getService(this, 2, new Intent(this, RoadScanBackgroundService.class).setAction(STOP), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                  Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
+                  return b.setSmallIcon(android.R.drawable.ic_menu_camera).setContentTitle("RoadScan Open — Arka Taraz")
+                          .setContentText(message).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
+                          .addAction(android.R.drawable.ic_menu_close_clear_cancel, "STOP", stop).build();
+              }
+              private void publish(String state, String message) {
+                  status = message;
+                  try {
+                      org.json.JSONObject o = recorder == null ? new org.json.JSONObject() : new org.json.JSONObject(recorder.getHealthStatusJson());
+                      o.put("state", state); o.put("activity_message", message); json = o.toString();
+                  } catch (Exception ignored) { json = "{\"state\":\"ERROR\"}"; }
+                  main.post(() -> { if (active && !closing) try { getSystemService(NotificationManager.class).notify(NOTIFICATION, notification(message)); } catch (RuntimeException ignored) {} });
+              }
+              private void initialize(boolean useRemote) {
+                  try {
+                      if (checkSelfPermission(android.Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED ||
+                          checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) throw new SecurityException("Camera and precise location required");
+                      PowerManager power = getSystemService(PowerManager.class);
+                      wake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RoadScan:Capture");
+                      wake.setReferenceCounted(false); wake.acquire();
+                      File external = getExternalFilesDir(null);
+                      storage = new File(external != null ? external : getFilesDir(), "RoadScan-Open");
+                      if (!storage.isDirectory() && !storage.mkdirs()) throw new java.io.IOException("Cannot create storage");
+                      recorder = new SensorAndVideoRecorder(this, storage);
+                      try { tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 80); } catch (RuntimeException ignored) {}
+                      sensors = getSystemService(SensorManager.class);
+                      locations = getSystemService(LocationManager.class);
+                      cameras = getSystemService(CameraManager.class);
+                      for (int type : new int[]{Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE}) {
+                          Sensor sensor = sensors.getDefaultSensor(type);
+                          if (sensor == null) { if (type == Sensor.TYPE_ACCELEROMETER) throw new IllegalStateException("Accelerometer unavailable"); continue; }
+                          readiness.requireSensor(type);
+                          if (!sensors.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME, worker)) throw new IllegalStateException("Required sensor unavailable: " + type);
+                          sensors.registerListener(recorder.getSensorDataSaver(), sensor, 10000, worker);
+                      }
+                      locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, this, worker.getLooper());
+                      locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, recorder.getSensorDataSaver(), worker.getLooper());
+                      locations.registerGnssStatusCallback(recorder.getSensorDataSaver().gpsStatusSaver, worker);
+                      readiness.requestStart();
+                      if (useRemote) openRemote();
+                      openDeadline = SystemClock.elapsedRealtime() + 15000;
+                      worker.postDelayed(this::openCamera, 400);
+                      worker.post(tick);
+                  } catch (Exception e) { finish("INITIALIZATION ERROR: " + e.getMessage(), true); }
+              }
+              private void openRemote() {
+                  try {
+                      android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager)getApplicationContext().getSystemService(WIFI_SERVICE);
+                      int ip = wifi.getConnectionInfo().getIpAddress();
+                      byte[] a = {(byte)ip,(byte)(ip>>8),(byte)(ip>>16),(byte)(ip>>24)};
+                      remote = new RoadScanRemote(java.net.InetAddress.getByAddress(a), new RoadScanRemote.Controller() {
+                          public String status() { return json; }
+                          public byte[] snapshot() { return null; }
+                          public boolean allowStart() { return false; }
+                          public boolean allowSnapshot() { return false; }
+                          public void command(String name) { worker.post(() -> {
+                              if (closing) return;
+                              if ("stop".equals(name)) finish("REMOTE_STOP", false);
+                              else if ("mark".equals(name) && recorder.isRecording()) recorder.getSensorDataSaver().recordEvent("USER_MARK", "background remote");
+                          }); }
+                      });
+                      dashboardUrl = remote.url();
+                  } catch (Exception e) { dashboardUrl = "Dashboard unavailable"; }
+              }
+              private void openCamera() {
+                  if (closing || opening || camera != null) return;
+                  try {
+                      String selected = null;
+                      for (String id : cameras.getCameraIdList()) {
+                          CameraCharacteristics c = cameras.getCameraCharacteristics(id);
+                          if (Integer.valueOf(CameraCharacteristics.LENS_FACING_BACK).equals(c.get(CameraCharacteristics.LENS_FACING))) { selected = id; characteristics = c; break; }
+                      }
+                      if (selected == null) throw new IllegalStateException("Rear camera unavailable");
+                      profile = new CaptureSettings(PreferenceManager.getDefaultSharedPreferences(this)).getSupportedQualityProfile();
+                      opening = true;
+                      cameras.openCamera(selected, new CameraDevice.StateCallback() {
+                          public void onOpened(CameraDevice d) { opening = false; if (closing) { d.close(); return; } camera = d; prepareProbe(); }
+                          public void onDisconnected(CameraDevice d) { d.close(); finish("CAMERA DISCONNECTED", true); }
+                          public void onError(CameraDevice d, int error) {
+                              d.close(); opening = false;
+                              if (camera == null && !closing && (error == ERROR_CAMERA_IN_USE || error == ERROR_MAX_CAMERAS_IN_USE) && SystemClock.elapsedRealtime() < openDeadline) worker.postDelayed(RoadScanBackgroundService.this::openCamera, 500);
+                              else finish("CAMERA ERROR " + error, true);
+                          }
+                      }, worker);
+                  } catch (Exception e) { opening = false; finish("CAMERA OPEN ERROR: " + e.getMessage(), true); }
+              }
+              private void prepareProbe() {
+                  try {
+                      StreamConfigurationMap map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                      Size[] sizes = map == null ? null : map.getOutputSizes(ImageFormat.YUV_420_888);
+                      if (sizes == null || sizes.length == 0) throw new IllegalStateException("Camera probe format unavailable");
+                      Size size = sizes[0];
+                      for (Size s : sizes) if ((long)s.getWidth()*s.getHeight() < (long)size.getWidth()*size.getHeight()) size = s;
+                      reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 2);
+                      reader.setOnImageAvailableListener(r -> { try (Image image = r.acquireLatestImage()) { if (image != null) lastFrame = SystemClock.elapsedRealtime(); } catch (RuntimeException ignored) {} }, worker);
+                      configure(reader.getSurface(), false);
+                  } catch (Exception e) { finish("CAMERA PROBE ERROR: " + e.getMessage(), true); }
+              }
+              private void configure(Surface surface, boolean recording) throws CameraAccessException {
+                  final int id = ++generation;
+                  configured = false;
+                  CaptureRequest.Builder b = recording ? new CaptureSettings(PreferenceManager.getDefaultSharedPreferences(this)).makeCaptureRequestBuilder(camera, Collections.singletonList(surface), Surface.ROTATION_90) : camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                  if (!recording) b.addTarget(surface);
+                  camera.createCaptureSession(Collections.singletonList(surface), new CameraCaptureSession.StateCallback() {
+                      public void onConfigured(CameraCaptureSession s) {
+                          if (closing || id != generation) { s.close(); return; }
+                          session = s;
+                          try { s.setRepeatingRequest(b.build(), recording ? recorder.getSensorDataSaver() : null, worker); configured = true; startingCapture = false; }
+                          catch (Exception e) { finish("CAPTURE REQUEST ERROR: " + e.getMessage(), true); }
+                      }
+                      public void onConfigureFailed(CameraCaptureSession s) { s.close(); if (!closing && id == generation) finish("CAMERA CONFIGURATION FAILED", true); }
+                  }, worker);
+              }
+              private void beginRecording() {
+                  readiness.cancelStart(); startingCapture = true; configured = false;
+                  captureDeadline = SystemClock.elapsedRealtime() + 20000;
+                  try {
+                      if (session != null) { session.stopRepeating(); session.close(); session = null; }
+                      Surface surface = recorder.start(profile, null, null, Surface.ROTATION_90, characteristics);
+                      recorder.getSensorDataSaver().recordEvent("BACKGROUND_MODE", "Service owns camera and sensors");
+                      configure(surface, true);
+                  } catch (Exception e) { finish("RECORDING START ERROR: " + e.getMessage(), true); }
+              }
+              private final Runnable tick = new Runnable() {
+                  public void run() {
+                      if (closing) return;
+                      try {
+                          long now = SystemClock.elapsedRealtime();
+                          readiness.setFreeStorageBytes(storage.getUsableSpace());
+                          readiness.setCameraReady(camera != null && configured && lastFrame > 0 && now-lastFrame <= 3000);
+                          if (recorder.isRecording()) {
+                              if (startingCapture && now > captureDeadline) { finish("CAMERA START TIMEOUT", true); return; }
+                              recorder.updateHealth(readiness.isGpsReady(), readiness.getGpsAccuracy(), readiness.areSensorsReady());
+                              RecordingHealthMonitor h = recorder.getHealthMonitor();
+                              Set<String> current = new HashSet<>(h.getWarnings());
+                              boolean newWarning = false;
+                              for (String w : current) if (!warnings.contains(w)) { recorder.getSensorDataSaver().recordEvent("WARNING_STARTED", w); newWarning = true; }
+                              for (String w : warnings) if (!current.contains(w)) recorder.getSensorDataSaver().recordEvent("WARNING_ENDED", w);
+                              warnings.clear(); warnings.addAll(current);
+                              if (newWarning && tone != null) tone.startTone(ToneGenerator.TONE_PROP_NACK, 400);
+                              if (h.getState() == RecordingHealthMonitor.State.ERROR) { finish(h.getStatusMessage(), true); return; }
+                              if (!confirmed && h.getState() == RecordingHealthMonitor.State.RECORDING) { confirmed = true; recordingConfirmed = true; if (tone != null) tone.startTone(ToneGenerator.TONE_PROP_ACK, 500); }
+                              publish(h.getState().name(), h.getStatusMessage() + " | " + h.getDurationMs()/1000 + " s");
+                          } else if (readiness.shouldStart()) beginRecording();
+                          else if (now > openDeadline && (camera == null || !configured || lastFrame == 0)) { finish("CAMERA PROBE TIMEOUT", true); return; }
+                          else publish("WAITING", readiness.getStatus());
+                      } catch (Exception e) { finish("MONITOR ERROR: " + e.getMessage(), true); return; }
+                      if (!closing) worker.postDelayed(this, 1000);
+                  }
+              };
+              private void finish(String reason, boolean error) {
+                  if (closing) return;
+                  closing = true; generation++;
+                  worker.removeCallbacks(tick);
+                  String result = error ? "ERROR: " + reason : "BACKGROUND CANCELLED";
+                  if (session != null) { try { session.stopRepeating(); } catch (Exception ignored) {} session.close(); session = null; }
+                  if (recorder != null && recorder.isRecording()) {
+                      try {
+                          recorder.getSensorDataSaver().recordEvent("BACKGROUND_STOP", reason);
+                          for (String w : warnings) recorder.getSensorDataSaver().recordEvent("WARNING_ACTIVE_AT_STOP", w);
+                          recorder.stop(this);
+                          result = error ? "INTERRUPTED: " + reason + " (partial files saved)" : "BACKGROUND RECORDING SAVED";
+                      } catch (RuntimeException e) { result = "SAVE ERROR: " + e.getMessage(); }
+                  }
+                  if (camera != null) { camera.close(); camera = null; }
+                  if (reader != null) { reader.close(); reader = null; }
+                  if (sensors != null) { sensors.unregisterListener(this); if (recorder != null) sensors.unregisterListener(recorder.getSensorDataSaver()); }
+                  if (locations != null) try { locations.removeUpdates(this); if (recorder != null) { locations.removeUpdates(recorder.getSensorDataSaver()); locations.unregisterGnssStatusCallback(recorder.getSensorDataSaver().gpsStatusSaver); } } catch (RuntimeException ignored) {}
+                  if (remote != null) remote.close();
+                  if (tone != null) { tone.release(); tone = null; }
+                  if (wake != null && wake.isHeld()) wake.release();
+                  dashboardUrl = ""; status = result; recordingConfirmed = false;
+                  final String finalResult = result;
+                  main.post(() -> {
+                      active = false;
+                      stopForeground(true);
+                      try {
+                          PendingIntent open = PendingIntent.getActivity(this, 3, new Intent(this, MainActivity.class), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                          Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
+                          getSystemService(NotificationManager.class).notify(NOTIFICATION + 1, b.setSmallIcon(android.R.drawable.ic_menu_camera).setContentTitle("RoadScan Open — Capture result").setContentText(finalResult).setStyle(new Notification.BigTextStyle().bigText(finalResult)).setAutoCancel(true).setContentIntent(open).build());
+                      } catch (RuntimeException ignored) {}
+                      stopSelf();
+                  });
+              }
+              @Override public void onDestroy() {
+                  if (worker != null && thread.isAlive()) worker.post(() -> { finish("SERVICE_DESTROYED", true); thread.quitSafely(); });
+                  super.onDestroy();
+              }
+              public void onSensorChanged(SensorEvent e) { readiness.onSensorEvent(e); }
+              public void onAccuracyChanged(Sensor s, int a) {}
+              public void onLocationChanged(Location l) { if (l == null || l.isFromMockProvider()) readiness.resetGps(); else readiness.onLocation(l); }
+              public void onProviderDisabled(String p) { readiness.resetGps(); }
+              public void onProviderEnabled(String p) { readiness.resetGps(); }
+              public void onStatusChanged(String p, int s, Bundle b) {}
+          }
+          ROADSCAN_BETA9_END
+          python3 "$RUNNER_TEMP/roadscan-beta/rs9_patch.py" mobile/android
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -648,7 +1076,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/roadscan-test"
-          javac -source 8 -target 8 -d "$RUNNER_TEMP/roadscan-test" "$RUNNER_TEMP/roadscan-beta/RoadScanRemote.java" "$RUNNER_TEMP/roadscan-beta/RemoteSelfTest.java"
+          javac -source 8 -target 8 -d "$RUNNER_TEMP/roadscan-test" mobile/android/app/src/main/java/ru/pilotguru/recorder/RoadScanRemote.java "$RUNNER_TEMP/roadscan-beta/RemoteSelfTest.java"
           java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.RemoteSelfTest
           javac -source 8 -target 8 -d "$RUNNER_TEMP/roadscan-test" "$RUNNER_TEMP/roadscan-beta/StartupPolicy.java" "$RUNNER_TEMP/roadscan-beta/StartupPolicyTest.java"
           java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.StartupPolicyTest
@@ -675,13 +1103,13 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta8-APK
+          name: RoadScan-Beta9-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta8-Android-Source
+          name: RoadScan-Beta9-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -694,6 +1122,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta8-Test-Results
+          name: RoadScan-Beta9-Test-Results
           path: mobile/android/app/build/test-results/
           if-no-files-found: ignore
