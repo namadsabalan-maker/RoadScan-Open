@@ -24,32 +24,35 @@ jobs:
           app=root/'mobile/android/app'
           j=app/'src/main/java/ru/pilotguru/recorder'
           assets=Path(__file__).resolve().parent
-
+          
           def edit(path, pairs):
               s=path.read_text(encoding='utf-8')
               for old,new in pairs:
                   if s.count(old)!=1: raise RuntimeError(f'{path}: expected exactly one match: {old[:100]!r}; found {s.count(old)}')
                   s=s.replace(old,new,1)
               path.write_text(s,encoding='utf-8')
-
-          for n in ('RoadScanRemote.java','SessionExport.java'):
+          
+          for n in ('RoadScanRemote.java','SessionExport.java','StartupPolicy.java'):
               (j/n).write_bytes((assets/n).read_bytes())
-
+          
           edit(j/'MainActivity.java', [
           ('private final SensorAndVideoRecorder recorder =\n            new SensorAndVideoRecorder(this, storageDir);','''private SensorAndVideoRecorder recorder;
               private RoadScanRemote remote;
               private boolean remoteKeys;
+              private long remoteEpoch;
               private volatile String remoteStatus = "{\\\"state\\\":\\\"IDLE\\\"}";
               private volatile byte[] remoteSnapshot;
               private long snapshotTime;
               private boolean snapshotEnabled;
-
+          
               private void closeRemote() {
+                  remoteEpoch++;
                   if (remote != null) { remote.close(); remote = null; }
                   remoteSnapshot = null;
                   snapshotEnabled = false;
+                  snapshotTime = 0;
               }
-
+          
               private void remoteOptions() {
                   final String[] labels = {"Enable local dashboard / داشبورد", "Disable dashboard / قطع اتصال", "Toggle Bluetooth shutter keys / ریموت", "Toggle GPS subtitles / زیرنویس GPS", "Sensor rate / نرخ سنسور"};
                   new android.app.AlertDialog.Builder(this).setTitle("RoadScan controls").setItems(labels,
@@ -78,9 +81,10 @@ jobs:
                           }
                       }).show();
               }
-
+          
               private void enableRemote(boolean snapshots) {
                   closeRemote();
+                  final long epoch = remoteEpoch;
                   try {
                       android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
                       int ip = wifi.getConnectionInfo().getIpAddress();
@@ -90,7 +94,7 @@ jobs:
                           public byte[] snapshot() { return remoteSnapshot; }
                           public void command(final String name) {
                               mainHandler.post(new Runnable() { public void run() {
-                                  if (!activityActive || remote == null) return;
+                                  if (!activityActive || remote == null || epoch != remoteEpoch) return;
                                   if ("start".equals(name)) requestStartRecording();
                                   else if ("stop".equals(name)) {
                                       if (recorder.isRecording() || startingRecording) { stopRecording(); restartPreview(); }
@@ -109,11 +113,31 @@ jobs:
                           }).setNegativeButton("Close",null).show();
                   } catch (Exception e) { closeRemote(); Toast.makeText(this,"Wi-Fi dashboard unavailable: "+e.getMessage(),Toast.LENGTH_LONG).show(); }
               }
-
+          
               private void publishRemote() {
                   if (remote == null) return;
-                  remoteStatus = recorder.getHealthStatusJson();
-                  if (!snapshotEnabled || !previewAvailable || videoPreviewTextureView == null) return;
+                  try {
+                      org.json.JSONObject status = new org.json.JSONObject(recorder.getHealthStatusJson());
+                      if (!persistentError.isEmpty()) {
+                          status.put("state", "ERROR");
+                          status.put("activity_message", persistentError);
+                      } else if (stoppingRecording) {
+                          status.put("state", "STOPPING");
+                      } else if (startingRecording && !sessionReady) {
+                          status.put("state", "STARTING");
+                      } else if (!recorder.isRecording() && readiness.isStartRequested()) {
+                          status.put("state", "WAITING");
+                          status.put("activity_message", readiness.getStatus());
+                      }
+                      remoteStatus = status.toString();
+                  } catch (org.json.JSONException e) {
+                      remoteStatus = "{\\\"state\\\":\\\"ERROR\\\"}";
+                  }
+                  if (!snapshotEnabled || !previewAvailable || videoPreviewTextureView == null
+                          || SystemClock.elapsedRealtimeNanos() - lastPreviewFrameNanos > FRAME_TIMEOUT_NS) {
+                      remoteSnapshot = null;
+                      return;
+                  }
                   long now = SystemClock.elapsedRealtime();
                   if (now - snapshotTime < 3000L) return;
                   snapshotTime = now;
@@ -125,7 +149,7 @@ jobs:
                       remoteSnapshot = out.toByteArray();
                   } finally { bitmap.recycle(); }
               }
-
+          
               @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
                   if (remoteKeys && activityActive && (event.getKeyCode() == android.view.KeyEvent.KEYCODE_VOLUME_UP || event.getKeyCode() == android.view.KeyEvent.KEYCODE_CAMERA)) {
                       if (event.getAction() == android.view.KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) recordButtonListener.onClick(takePictureButton);
@@ -140,7 +164,7 @@ jobs:
                   settingsButton.setOnLongClickListener(new View.OnLongClickListener() {
                       @Override public boolean onLongClick(View view) { remoteOptions(); return true; }
                   });'''),
-          ('if (startingRecording &&\n                SystemClock.elapsedRealtime()','if (!recordingConfirmed &&\n                SystemClock.elapsedRealtime()'),
+          ('if (startingRecording &&\n                SystemClock.elapsedRealtime()\n                - startRequestTimeMs\n                > START_TIMEOUT_MS)', 'if (StartupPolicy.cameraStartTimedOut(startingRecording, sessionReady, SystemClock.elapsedRealtime() - startRequestTimeMs, START_TIMEOUT_MS))'),
           ('if (state ==\n                RecordingHealthMonitor.State.ERROR) {','''if (state ==
                           RecordingHealthMonitor.State.ERROR) {
                       String reason = monitor.getStatusMessage();
@@ -155,11 +179,11 @@ jobs:
           ])
           # remove now unreachable duplicate branch cleanly
           p=j/'MainActivity.java';s=p.read_text();s=s.replace('''        if (false) {
-
+          
                       displayStatus(
                               monitor.getStatusMessage(),
                               Color.RED);
-
+          
                       return;
                   }
           ''','');p.write_text(s)
@@ -171,26 +195,25 @@ jobs:
           ('                                SAMPLE_PERIOD_US);','                                1000000 / requestedRateHz());'),
           ('writer.name("requested_sensor_rate_hz")\n                    .value(100);','writer.name("requested_sensor_rate_hz")\n                    .value(requestedRateHz());')])
           edit(j/'SensorAndVideoRecorder.java', [
-          ('validateVideoFile();','validateVideoFile();\n\n        if (videoValid && !sensorRecorder.hasWriteError()) {\n            try { SessionExport.export(recordingDir, android.preference.PreferenceManager.getDefaultSharedPreferences(parentActivity).getBoolean("roadscan_subtitles", false), recordingStartNanos); }\n            catch (Exception e) { Log.w(TAG, "GPX/subtitle export failed", e); }\n        }')])
+          ('validateVideoFile();','validateVideoFile();\n\n        if (videoValid && !sensorRecorder.hasWriteError()) {\n            try { SessionExport.export(recordingDir, android.preference.PreferenceManager.getDefaultSharedPreferences(parentActivity).getBoolean("roadscan_subtitles", false), recordingStartNanos); }\n            catch (Exception e) { Log.w(TAG, "GPX/subtitle export failed", e); lastError = "GPX/subtitle export failed: " + e.getMessage(); stopSuccessful = false; }\n        }')])
           edit(app/'src/main/AndroidManifest.xml',[
           ('<uses-permission android:name="android.permission.CAMERA" />','<uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />'),
           ('android.hardware.sensor.gyroscope" android:required="true"','android.hardware.sensor.gyroscope" android:required="false"'),
           ('android:allowBackup="true"','android:allowBackup="false"'),
           ('android:label="@string/app_name"','android:label="RoadScan Open"')])
-          edit(app/'build.gradle', [('versionName "0.1.5"','versionName "1.0-beta1"'),('versionCode 5','versionCode 10'),('android {','android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }')])
+          edit(app/'build.gradle', [('versionName "0.1.5"','versionName "1.0-beta2"'),('versionCode 5','versionCode 11'),('android {','android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }')])
           print('RoadScan beta overlay applied successfully')
-
           ROADSCAN_END_FILE
           cat > "$RUNNER_TEMP/roadscan-beta/RoadScanRemote.java" <<'ROADSCAN_END_FILE'
           package ru.pilotguru.recorder;
-
+          
           import java.io.*;
           import java.net.*;
           import java.nio.charset.StandardCharsets;
           import java.security.SecureRandom;
           import java.util.Locale;
           import java.util.concurrent.*;
-
+          
           /** Explicitly enabled, local-network-only monitoring. No cloud service. */
           final class RoadScanRemote implements Closeable {
               interface Controller {
@@ -205,7 +228,7 @@ jobs:
                       TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(8));
               private volatile boolean closed;
               private final Thread acceptThread;
-
+          
               RoadScanRemote(InetAddress address, Controller controller) throws IOException {
                   if (!address.isSiteLocalAddress() || address.isLoopbackAddress())
                       throw new IOException("A private Wi-Fi IPv4 address is required");
@@ -265,6 +288,7 @@ jobs:
                           byte[] jpeg = controller.snapshot();
                           send(socket, jpeg == null ? 503 : 200, "image/jpeg", jpeg == null ? new byte[0] : jpeg);
                       } else if ("POST".equals(method) && ("/start".equals(path) || "/stop".equals(path) || "/mark".equals(path))) {
+                          if (closed) { send(socket, 503, "text/plain", new byte[0]); return; }
                           controller.command(path.substring(1));
                           send(socket, 202, "text/plain", "accepted".getBytes(StandardCharsets.US_ASCII));
                       } else send(socket, 404, "text/plain", new byte[0]);
@@ -282,7 +306,6 @@ jobs:
                   + "<h1>RoadScan Open</h1><p id=state>CONNECTING</p><button onclick=cmd('start')>START</button><button onclick=cmd('stop')>STOP / CANCEL</button><button onclick=cmd('mark')>MARK</button><p><label><input type=checkbox id=preview> Camera preview</label></p><img id=pic hidden><pre id=info></pre><p>Use while stationary or by a passenger. Local trusted Wi-Fi only. No internet required.</p>"
                   + "<script>const token=location.hash.slice(1);const headers={Authorization:'Bearer '+token};const state=document.getElementById('state'),info=document.getElementById('info'),pic=document.getElementById('pic');let url=null;async function req(p,m='GET'){let c=new AbortController();let t=setTimeout(()=>c.abort(),2500);try{let r=await fetch(p,{method:m,headers,signal:c.signal,cache:'no-store'});if(!r.ok)throw Error(r.status);return r}finally{clearTimeout(t)}}async function cmd(n){try{await req('/'+n,'POST')}catch(e){alert('Command not confirmed')}}async function poll(){try{let s=await(await req('/status')).json();state.textContent=s.state;state.style.color=s.state==='RECORDING'?'#ff7070':s.state==='READY'?'#6ee7a0':s.state==='ERROR'?'#ff7070':'#ffcc66';info.textContent=JSON.stringify(s,null,2);if(document.getElementById('preview').checked){try{let b=await(await req('/snapshot')).blob();if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(b);pic.src=url;pic.hidden=false}catch(e){pic.hidden=true}}else{pic.hidden=true}}catch(e){state.textContent='DISCONNECTED';state.style.color='#aaa';info.textContent='No current status';pic.hidden=true}setTimeout(poll,1000)}poll();</script></html>";
           }
-
           ROADSCAN_END_FILE
           cat > "$RUNNER_TEMP/roadscan-beta/SessionExport.java" <<'ROADSCAN_END_FILE'
           package ru.pilotguru.recorder;
@@ -290,7 +313,7 @@ jobs:
           import java.io.*;
           import java.text.SimpleDateFormat;
           import java.util.*;
-
+          
           final class SessionExport {
               private SessionExport() {}
               static void export(File dir, boolean subtitles, long videoStartNs) throws IOException {
@@ -331,7 +354,6 @@ jobs:
               }
               static String stamp(long ms){return String.format(Locale.US,"%02d:%02d:%02d,%03d",ms/3600000,(ms/60000)%60,(ms/1000)%60,ms%1000);}
           }
-
           ROADSCAN_END_FILE
           cat > "$RUNNER_TEMP/roadscan-beta/RemoteSelfTest.java" <<'ROADSCAN_END_FILE'
           package ru.pilotguru.recorder;
@@ -366,7 +388,31 @@ jobs:
                   System.out.println("RemoteSelfTest passed (8 assertions)");
               }
           }
-
+          ROADSCAN_END_FILE
+          cat > "$RUNNER_TEMP/roadscan-beta/StartupPolicy.java" <<'ROADSCAN_END_FILE'
+          package ru.pilotguru.recorder;
+          /** Camera configuration timeout is independent of GPS and recording health warnings. */
+          final class StartupPolicy {
+              private StartupPolicy() {}
+              static boolean cameraStartTimedOut(boolean starting, boolean sessionReady, long elapsedMs, long limitMs) {
+                  return starting && !sessionReady && elapsedMs > limitMs;
+              }
+          }
+          ROADSCAN_END_FILE
+          cat > "$RUNNER_TEMP/roadscan-beta/StartupPolicyTest.java" <<'ROADSCAN_END_FILE'
+          package ru.pilotguru.recorder;
+          public class StartupPolicyTest {
+              private static void check(boolean v) { if (!v) throw new AssertionError(); }
+              public static void main(String[] args) {
+                  check(!StartupPolicy.cameraStartTimedOut(true, false, 19999, 20000));
+                  check(!StartupPolicy.cameraStartTimedOut(true, false, 20000, 20000));
+                  check(StartupPolicy.cameraStartTimedOut(true, false, 20001, 20000));
+                  check(!StartupPolicy.cameraStartTimedOut(true, true, 60000, 20000));
+                  check(!StartupPolicy.cameraStartTimedOut(false, true, 60000, 20000));
+                  check(!StartupPolicy.cameraStartTimedOut(false, false, 60000, 20000));
+                  System.out.println("StartupPolicyTest passed (6 assertions)");
+              }
+          }
           ROADSCAN_END_FILE
           python3 "$RUNNER_TEMP/roadscan-beta/apply_beta.py" .
       - name: Setup Java 17
@@ -380,6 +426,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/roadscan-test"
           javac -source 8 -target 8 -d "$RUNNER_TEMP/roadscan-test" "$RUNNER_TEMP/roadscan-beta/RoadScanRemote.java" "$RUNNER_TEMP/roadscan-beta/RemoteSelfTest.java"
           java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.RemoteSelfTest
+          javac -source 8 -target 8 -d "$RUNNER_TEMP/roadscan-test" "$RUNNER_TEMP/roadscan-beta/StartupPolicy.java" "$RUNNER_TEMP/roadscan-beta/StartupPolicyTest.java"
+          java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.StartupPolicyTest
       - name: Install Android SDK directly
         shell: bash
         run: |
@@ -406,13 +454,13 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta-APK
+          name: RoadScan-Beta2-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta-Android-Source
+          name: RoadScan-Beta2-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -424,6 +472,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta-Test-Results
+          name: RoadScan-Beta2-Test-Results
           path: mobile/android/app/build/test-results/
           if-no-files-found: ignore
