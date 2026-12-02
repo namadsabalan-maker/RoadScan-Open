@@ -2167,6 +2167,241 @@ jobs:
           python3 -m py_compile mobile/android/roadscan-tools/roadscan-sync-audit.py
           set -o pipefail
           python3 mobile/android/roadscan-tools/roadscan-sync-audit.py --self-test | tee mobile/android/roadscan-tools/beta13-sync-test.txt
+      - name: Apply Beta 14 segmented recording overlay
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/roadscan-beta/rs14_patch.py" <<'ROADSCAN_BETA14_END'
+          from pathlib import Path
+          import sys
+          app=Path(sys.argv[1])/'app'; j=app/'src/main/java/ru/pilotguru/recorder'
+          def edit(p,old,new):
+              s=p.read_text(); assert s.count(old)==1,(p.name,old[:120],s.count(old)); p.write_text(s.replace(old,new))
+          for f in ['SegmentPolicy.java','SegmentJournal.java']:
+              (j/f).write_bytes(Path(__file__).with_name(f).read_bytes())
+          p=app/'build.gradle'
+          edit(p,'minSdkVersion 24','minSdkVersion 26');edit(p,'versionCode 22','versionCode 23');edit(p,'versionName "1.0-beta13"','versionName "1.0-beta14"')
+          p=j/'SensorAndVideoRecorder.java'
+          edit(p,'    private File videoFile;','''    private File videoFile;
+              private File pendingSegment;
+              private int segmentNumber;
+              private long segmentLimit;
+              private int segmentMinutes;
+              private boolean acceptingSegments;
+              private String segmentError = "";
+              private SegmentJournal segmentJournal;
+          
+              private synchronized void handleSegmentInfo(MediaRecorder mr, int what) {
+                  if (mr != videoRecorder || !acceptingSegments) return;
+                  try {
+                      if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_APPROACHING) {
+                          if (pendingSegment != null) throw new IOException("Previous segment still pending");
+                          File next = new File(recordingDir, SegmentPolicy.name(segmentNumber + 1));
+                          if (next.exists()) throw new IOException("Segment already exists");
+                          pendingSegment = next;
+                          mr.setNextOutputFile(next);
+                          segmentJournal.event("NEXT_ARMED", next.getName());
+                      } else if (what == MediaRecorder.MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED) {
+                          if (pendingSegment == null) throw new IOException("Unexpected segment switch");
+                          segmentNumber++;
+                          segmentJournal.event("SWITCH_CALLBACK", pendingSegment.getName());
+                          sensorRecorder.recordEvent("SEGMENT_SWITCH_CALLBACK", pendingSegment.getName());
+                          pendingSegment = null;
+                      } else if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED) {
+                          throw new IOException("Recorder reached size limit without switching");
+                      }
+                  } catch (Exception e) {
+                      segmentError = "Segment rollover: " + e.getMessage();
+                      lastError = segmentError;
+                      mediaRecorderError = true;
+                      sensorRecorder.recordEvent("SEGMENT_ERROR", segmentError);
+                  }
+              }''')
+          edit(p,'            videoRecorder.setMaxFileSize(0);','''            segmentMinutes = SegmentPolicy.minutes(android.preference.PreferenceManager.getDefaultSharedPreferences(parentActivity).getInt("roadscan_segment_minutes", 30));
+                      segmentLimit = SegmentPolicy.limit(segmentMinutes, requestedBitrate);
+                      segmentNumber = 1;
+                      segmentJournal = new SegmentJournal(recordingDir);
+                      segmentJournal.event("CONFIG", "target_minutes=" + segmentMinutes + ";size_limit_bytes=" + segmentLimit);
+                      videoRecorder.setMaxFileSize(segmentLimit);''')
+          edit(p,'''                    sensorRecorder.recordEvent(
+                                      "MEDIA_RECORDER_INFO",
+                                      what + "/" + extra);''','''                    handleSegmentInfo(mr, what);
+                              sensorRecorder.recordEvent("MEDIA_RECORDER_INFO", what + "/" + extra);''')
+          edit(p,'            videoRecorder.start();','''            acceptingSegments = true;
+                      segmentJournal.event("START_COMMAND", videoFile.getName());
+                      videoRecorder.start();''')
+          edit(p,'        recordingDir = null;','''        acceptingSegments = false;
+                  pendingSegment = null;
+                  segmentNumber = 0;
+                  segmentJournal = null;
+                  segmentError = "";
+                  segmentLimit = 0;
+                  segmentMinutes = 0;
+                  recordingDir = null;''')
+          edit(p,'        healthMonitor.setStopping();','''        healthMonitor.setStopping();
+                  acceptingSegments = false;''')
+          edit(p,'''        mediaRecorderStarted = false;
+          
+                  releaseMediaRecorder();''','''        mediaRecorderStarted = false;
+          
+                  releaseMediaRecorder();
+                  // Only discard a never-written, unused destination after recorder release.
+                  if (pendingSegment != null && pendingSegment.isFile() && pendingSegment.length() == 0) pendingSegment.delete();
+                  pendingSegment = null;
+                  if (segmentJournal != null) try { segmentJournal.event("STOP_RETURN", ""); } catch (IOException e) { stopSuccessful = false; segmentError = e.toString(); }''')
+          edit(p,'                validateVideoFile();','                validateSegments();')
+          edit(p,'android.preference.PreferenceManager.getDefaultSharedPreferences(parentActivity).getBoolean("roadscan_subtitles", false), recordingStartNanos','SegmentJournal.videos(recordingDir).length == 1 && android.preference.PreferenceManager.getDefaultSharedPreferences(parentActivity).getBoolean("roadscan_subtitles", false), recordingStartNanos')
+          edit(p,'    private boolean validateVideoFile() {','''    private boolean validateSegments() {
+                  File original = videoFile;
+                  long bytes = 0, duration = 0;
+                  boolean valid = true;
+                  File[] files = SegmentJournal.videos(recordingDir);
+                  org.json.JSONArray entries = new org.json.JSONArray();
+                  try {
+                      for (File f : files) {
+                          videoFile = f;
+                          finalVideoDurationMs = 0;
+                          boolean ok = validateVideoFile();
+                          bytes += f.length();
+                          if (ok) duration += finalVideoDurationMs;
+                          valid &= ok;
+                          org.json.JSONObject entry = new org.json.JSONObject();
+                          entry.put("file", f.getName()); entry.put("bytes", f.length());
+                          entry.put("duration_ms", ok ? finalVideoDurationMs : org.json.JSONObject.NULL);
+                          entry.put("container_readable", ok);
+                          entry.put("absolute_frame_alignment_verified", false);
+                          entries.put(entry);
+                      }
+                      org.json.JSONObject manifest = new org.json.JSONObject();
+                      manifest.put("schema_version", 1); manifest.put("target_minutes", segmentMinutes);
+                      manifest.put("size_limit_bytes", segmentLimit); manifest.put("segments", entries);
+                      manifest.put("boundary_source", "asynchronous recorder callbacks; not exact encoded frame timestamps");
+                      manifest.put("boundary_alignment_verified", false);
+                      manifest.put("rollover_error", segmentError);
+                      manifest.put("metadata_storage", "session sidecar files");
+                      manifest.put("session_start_elapsed_ns", recordingStartNanos);
+                      manifest.put("session_end_elapsed_ns", recordingEndNanos);
+                      SegmentJournal.writeManifest(recordingDir, manifest);
+                  } catch (Exception e) { valid = false; lastError = "Segment manifest: " + e.getMessage(); }
+                  finally { videoFile = original; finalVideoBytes = bytes; finalVideoDurationMs = duration; }
+                  return valid && files.length > 0 && segmentError.isEmpty();
+              }
+          
+              private boolean validateVideoFile() {''')
+          edit(p,'            writer.name("video_size_bytes")','''            writer.name("video_duration_definition").value("Sum of readable MP4 segment durations, not elapsed session time");
+                      writer.name("video_segment_count").value(SegmentJournal.videos(recordingDir).length);
+                      writer.name("segment_target_minutes").value(segmentMinutes);
+                      writer.name("segment_size_limit_bytes").value(segmentLimit);
+                      writer.name("segment_boundary_alignment_verified").value(false);
+                      writer.name("video_size_bytes")''')
+          edit(p,'''        return videoFile == null
+                          ? 0
+                          : videoFile.length();''','''        return SegmentJournal.totalBytes(recordingDir);''')
+          p=j/'RecordingHealthMonitor.java'
+          edit(p,'long currentBytes = videoFile.length();','long currentBytes = SegmentJournal.totalBytes(storageDirectory);')
+          edit(p,'            warnings.add("LOW_STORAGE");','            warnings.add("LOW_STORAGE — stopping to preserve files");\n            criticalError = true;')
+          p=j/'MainActivity.java'
+          edit(p,'"Background recording + local dashboard"};','"Background recording + local dashboard", "Video segment length"};')
+          edit(p,'                    if (which == 8 || which == 9) {','''                    if (which == 10) {
+                                  if (operationsBusy()) return;
+                                  final int[] options = {1,5,10,15,30,60};
+                                  new android.app.AlertDialog.Builder(MainActivity.this).setTitle("Approximate segment duration (size based)")
+                                      .setItems(new String[]{"1 minute (test)","5 minutes (test)","10 minutes","15 minutes","30 minutes (default)","60 minutes (size capped)"}, (d,i) -> {
+                                          PreferenceManager.getDefaultSharedPreferences(MainActivity.this).edit().putInt("roadscan_segment_minutes",options[i]).apply();
+                                          Toast.makeText(MainActivity.this,"Next survey: target " + options[i] + " min",Toast.LENGTH_SHORT).show();
+                                      }).setNegativeButton("Cancel",null).show();
+                              } else if (which == 8 || which == 9) {''')
+          p=j/'SessionLibrary.java'
+          edit(p,'video.length()/1048576.0,dir.getName()','SegmentJournal.totalBytes(dir)/1048576.0,dir.getName() + " | " + SegmentJournal.videos(dir).length + " video(s)"')
+          edit(p,'        if(video.isFile()&&video.length()>0) b.setPositiveButton("Play video",(d,w)->play(a,video));','''        File[] clips = SegmentJournal.videos(dir);
+                  if(clips.length > 0) b.setPositiveButton("Play video",(d,w)-> {
+                      if(clips.length == 1) { play(a,clips[0]); return; }
+                      String[] names = new String[clips.length];
+                      for(int i=0;i<clips.length;i++) names[i] = clips[i].getName() + " | " + String.format(Locale.US,"%.1f MiB",clips[i].length()/1048576.0);
+                      new AlertDialog.Builder(a).setTitle("Video segments").setItems(names,(dlg,i)->play(a,clips[i])).setNegativeButton("Back",(dlg,i)->details(a,root,dir)).show();
+                  });''')
+          p=j/'DatasetTiming.java'
+          edit(p,'            MediaExtractor ex=new MediaExtractor();','''            out.put("video_segment_count",SegmentJournal.videos(dir).length);
+                      out.put("video_probe_scope","first video only; see segments.json for all container checks");
+                      MediaExtractor ex=new MediaExtractor();''')
+          print('Beta 14 native rollover overlay applied')
+          p=j/'SensorAndVideoRecorder.java'
+          edit(p,'    private void cleanupFailedStart() {','    private void cleanupFailedStart() {\n        acceptingSegments = false;')
+          p=app.parent/'roadscan-tools/roadscan-sync-audit.py'
+          edit(p,"    video=Path(video) if video else directory/'video.mp4'",'''    clips=sorted(p for p in directory.glob('video*.mp4') if p.name=='video.mp4' or p.stem.startswith('video_') and p.stem[6:].isdigit())
+              if len(clips)>1 or v.get('video_segment_count',0)>1:
+                  report['comparison']={'status':'REFUSED_MULTI_SEGMENT_ABSOLUTE_ALIGNMENT','absolute_alignment_verified':False}
+                  report['warnings'].append('Segment callbacks are not encoded frame boundaries; no global PTS offset assumed.')
+                  report['segments']=[]
+                  probe=ffprobe or shutil.which('ffprobe')
+                  for clip in clips:
+                      item={'file':clip.name,'bytes':clip.stat().st_size}
+                      if probe:
+                          try:
+                              pts,missing=video_packets(clip,probe)
+                              item['encoded_packets']=intervals(pts);item['missing_pts']=missing
+                          except Exception as exc: item['probe_error']=str(exc)
+                      report['segments'].append(item)
+                  return report
+              video=Path(video) if video else directory/'video.mp4' ''')
+          ROADSCAN_BETA14_END
+          cat > "$RUNNER_TEMP/roadscan-beta/SegmentPolicy.java" <<'ROADSCAN_BETA14_END'
+          package ru.pilotguru.recorder;
+          final class SegmentPolicy {
+              static int minutes(int n) { return n==1||n==5||n==10||n==15||n==30||n==60 ? n : 30; }
+              static long limit(int n, int bitrate) {
+                  return Math.min(3800000000L, Math.max(16000000L, ((long)Math.max(1,bitrate))*60L*minutes(n)/8L));
+              }
+              static String name(int n) { return n==1 ? "video.mp4" : String.format(java.util.Locale.US,"video_%06d.mp4",n); }
+          }
+          ROADSCAN_BETA14_END
+          cat > "$RUNNER_TEMP/roadscan-beta/SegmentJournal.java" <<'ROADSCAN_BETA14_END'
+          package ru.pilotguru.recorder;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Arrays;
+          import android.os.SystemClock;
+          import org.json.JSONObject;
+          final class SegmentJournal {
+              private final File file;
+              SegmentJournal(File dir) { file = new File(dir,"segment_events.csv"); }
+              synchronized void event(String event,String detail) throws IOException {
+                  boolean fresh=!file.exists();
+                  try(FileOutputStream out=new FileOutputStream(file,true)) {
+                      if(fresh) out.write("callback_elapsed_ns,event,detail\n".getBytes(StandardCharsets.UTF_8));
+                      String line=SystemClock.elapsedRealtimeNanos()+","+event+",\""+detail.replace("\"","\"\"").replace("\n"," ").replace("\r"," ")+"\"\n";
+                      out.write(line.getBytes(StandardCharsets.UTF_8)); out.getFD().sync();
+                  }
+              }
+              static File[] videos(File dir) {
+                  if(dir==null)return new File[0];
+                  File[] files=dir.listFiles(f->f.isFile()&&(f.getName().equals("video.mp4")||f.getName().matches("video_[0-9]{6,}\\.mp4")));
+                  if(files==null)return new File[0];
+                  Arrays.sort(files,(a,b)->a.getName().compareTo(b.getName())); return files;
+              }
+              static long totalBytes(File dir) { long n=0;for(File f:videos(dir))n+=f.length();return n; }
+              static void writeManifest(File dir,JSONObject object) throws Exception {
+                  File temp=new File(dir,".segments.tmp"), target=new File(dir,"segments.json");
+                  try(FileOutputStream out=new FileOutputStream(temp)) {out.write(object.toString(2).getBytes(StandardCharsets.UTF_8));out.getFD().sync();}
+                  if(!temp.renameTo(target))throw new IOException("Cannot publish segments.json");
+              }
+          }
+          ROADSCAN_BETA14_END
+          cat > "$RUNNER_TEMP/roadscan-beta/SegmentPolicyTest.java" <<'ROADSCAN_BETA14_END'
+          package ru.pilotguru.recorder;
+          public final class SegmentPolicyTest {
+              public static void main(String[] args) {
+                  if(SegmentPolicy.minutes(0)!=30 || SegmentPolicy.minutes(5)!=5) throw new AssertionError();
+                  if(SegmentPolicy.limit(30,17000000)!=3800000000L) throw new AssertionError();
+                  if(SegmentPolicy.limit(5,17000000)!=637500000L) throw new AssertionError();
+                  if(SegmentPolicy.limit(60,Integer.MAX_VALUE)!=3800000000L) throw new AssertionError();
+                  if(!SegmentPolicy.name(1).equals("video.mp4")||!SegmentPolicy.name(2).equals("video_000002.mp4"))throw new AssertionError();
+                  System.out.println("Segment policy: PASS (5 checks)");
+              }
+          }
+          ROADSCAN_BETA14_END
+          python3 "$RUNNER_TEMP/roadscan-beta/rs14_patch.py" mobile/android
+          python3 -m py_compile mobile/android/roadscan-tools/roadscan-sync-audit.py
+          python3 mobile/android/roadscan-tools/roadscan-sync-audit.py --self-test
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -2184,6 +2419,11 @@ jobs:
           java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.RoadScanLanguageTest
           javac -source 8 -target 8 -d "$RUNNER_TEMP/roadscan-test" "$RUNNER_TEMP/roadscan-beta/CaptureStartPolicy.java" "$RUNNER_TEMP/roadscan-beta/CaptureStartPolicyTest.java"
           java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.CaptureStartPolicyTest | tee mobile/android/roadscan-tools/beta11-policy-test.txt
+      - name: Test Beta 14 segmentation policy
+        shell: bash
+        run: |
+          javac -source 8 -target 8 -d "$RUNNER_TEMP/roadscan-test" "$RUNNER_TEMP/roadscan-beta/SegmentPolicy.java" "$RUNNER_TEMP/roadscan-beta/SegmentPolicyTest.java"
+          java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.SegmentPolicyTest | tee mobile/android/roadscan-tools/beta14-segment-test.txt
       - name: Install Android SDK directly
         shell: bash
         run: |
@@ -2205,13 +2445,13 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta13-APK
+          name: RoadScan-Beta14-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta13-Android-Source
+          name: RoadScan-Beta14-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -2225,9 +2465,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta13-Test-Results
+          name: RoadScan-Beta14-Test-Results
           path: |
             mobile/android/app/build/test-results/
             mobile/android/roadscan-tools/beta11-policy-test.txt
             mobile/android/roadscan-tools/beta13-sync-test.txt
+            mobile/android/roadscan-tools/beta14-segment-test.txt
           if-no-files-found: ignore
