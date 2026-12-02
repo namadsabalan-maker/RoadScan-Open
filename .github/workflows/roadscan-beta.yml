@@ -201,7 +201,87 @@ jobs:
           ('android.hardware.sensor.gyroscope" android:required="true"','android.hardware.sensor.gyroscope" android:required="false"'),
           ('android:allowBackup="true"','android:allowBackup="false"'),
           ('android:label="@string/app_name"','android:label="RoadScan Open"')])
-          edit(app/'build.gradle', [('versionName "0.1.5"','versionName "1.0-beta2"'),('versionCode 5','versionCode 11'),('android {','android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }')])
+          edit(app/'build.gradle', [('compileSdkVersion 26','compileSdkVersion 28'),('targetSdkVersion 26','targetSdkVersion 28'),('versionName "0.1.5"','versionName "1.0-beta3"'),('versionCode 5','versionCode 12'),('android {','android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }')])
+          edit(j/'MainActivity.java', [
+          ('private final File storageDir = new File(\n            Environment.getExternalStorageDirectory(),\n            "RoadScan-Open");','private File storageDir;'),
+          ('recorder = new SensorAndVideoRecorder(this, storageDir);','''File external = getExternalFilesDir(null);
+                  storageDir = new File(external != null ? external : getFilesDir(), "RoadScan-Open");
+                  recorder = new SensorAndVideoRecorder(this, storageDir);'''),
+          ('        Manifest.permission.WRITE_EXTERNAL_STORAGE,\n',''),
+          ('        activityActive = false;\n        closeRemote();','''        if (recorder != null && recorder.isRecording()) {
+                      recorder.getSensorDataSaver().recordEvent("ACTIVITY_STOPPED", "Recording finalized because the activity left foreground");
+                  }
+                  activityActive = false;
+                  closeRemote();'''),
+          ('"Sensor rate / نرخ سنسور"','"Sensor rate / نرخ سنسور", "Storage location / محل ذخیره", "Export latest session ZIP / خروجی آخرین برداشت"'),
+          ('final int[] rates = {25, 50, 100, 200};', 'if (which == 5) { new android.app.AlertDialog.Builder(MainActivity.this).setTitle("Storage / محل ذخیره").setMessage(storageDir.getAbsolutePath()).setPositiveButton("OK", null).show(); return; } if (which == 6) { exportLatestSession(); return; } final int[] rates = {25, 50, 100, 200};'),
+          ('Environment\n                .getExternalStorageDirectory();','storageDir.getParentFile();'),
+          ])
+          edit(app/'src/main/AndroidManifest.xml', [
+          ('<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />',''),
+          ('android:name=".MainActivity" android:screenOrientation','android:name=".MainActivity" android:exported="true" android:screenOrientation'),
+          ])
+          edit(j/'MainActivity.java', [
+          ('    private void restartPreview() {', '''    private File exportSession;
+              private boolean exportBusy;
+              private static final int EXPORT_SESSION = 201;
+          
+              private void exportLatestSession() {
+                  if (recorder.isRecording() || startingRecording || exportBusy || exportSession != null) {
+                      Toast.makeText(this, "Stop recording first / ابتدا ضبط را متوقف کنید", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  File[] dirs = storageDir.listFiles();
+                  File latest = null;
+                  if (dirs != null) for (File dir : dirs) {
+                      if (dir.isDirectory() && new File(dir, "recording_validation.json").isFile()
+                              && (latest == null || dir.getName().compareTo(latest.getName()) > 0)) latest = dir;
+                  }
+                  if (latest == null) { Toast.makeText(this, "No finalized session / برداشتی موجود نیست", Toast.LENGTH_SHORT).show(); return; }
+                  exportSession = latest;
+                  Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                  intent.addCategory(Intent.CATEGORY_OPENABLE);
+                  intent.setType("application/zip");
+                  intent.putExtra(Intent.EXTRA_TITLE, "RoadScan-" + latest.getName() + ".zip");
+                  try { startActivityForResult(intent, EXPORT_SESSION); }
+                  catch (RuntimeException e) { exportSession = null; Toast.makeText(this, "Export picker unavailable", Toast.LENGTH_LONG).show(); }
+              }
+          
+              @Override protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (request != EXPORT_SESSION) return;
+                  final File session = exportSession;
+                  exportSession = null;
+                  if (result != RESULT_OK || data == null || data.getData() == null || session == null) return;
+                  final android.net.Uri uri = data.getData();
+                  exportBusy = true;
+                  new Thread(() -> {
+                      boolean ok = false;
+                      try (java.io.OutputStream stream = getContentResolver().openOutputStream(uri, "w")) {
+                          if (stream == null) throw new IOException("Cannot open export destination");
+                          try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(stream)) {
+                              File[] files = session.listFiles();
+                              if (files == null) throw new IOException("Cannot list session files");
+                              byte[] buffer = new byte[65536];
+                              for (File file : files) {
+                                  if (!file.isFile()) continue;
+                                  zip.putNextEntry(new java.util.zip.ZipEntry(file.getName()));
+                                  try (java.io.InputStream input = new java.io.FileInputStream(file)) {
+                                      int count; while ((count = input.read(buffer)) != -1) zip.write(buffer, 0, count);
+                                  }
+                                  zip.closeEntry();
+                              }
+                              zip.finish();
+                          }
+                          ok = true;
+                      } catch (Exception e) { android.util.Log.e("RoadScan", "Export failed", e); }
+                      final boolean success = ok;
+                      runOnUiThread(() -> { exportBusy = false; Toast.makeText(this, success ? "ZIP saved / ذخیره شد" : "Export failed; destination may be incomplete / خطای خروجی", Toast.LENGTH_LONG).show(); });
+                  }, "RoadScanExport").start();
+              }
+          
+              private void restartPreview() {'''),
+          ])
           print('RoadScan beta overlay applied successfully')
           ROADSCAN_END_FILE
           cat > "$RUNNER_TEMP/roadscan-beta/RoadScanRemote.java" <<'ROADSCAN_END_FILE'
@@ -435,7 +515,7 @@ jobs:
           set +o pipefail
           yes | "$SDKMANAGER" --licenses
           set -o pipefail
-          "$SDKMANAGER" --install "platforms;android-26" "build-tools;28.0.3"
+          "$SDKMANAGER" --install "platforms;android-28" "build-tools;28.0.3"
       - name: Setup Java 8
         uses: actions/setup-java@v5
         with:
@@ -454,13 +534,13 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta2-APK
+          name: RoadScan-Beta3-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta2-Android-Source
+          name: RoadScan-Beta3-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -472,6 +552,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta2-Test-Results
+          name: RoadScan-Beta3-Test-Results
           path: mobile/android/app/build/test-results/
           if-no-files-found: ignore
