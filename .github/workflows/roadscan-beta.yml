@@ -1067,6 +1067,89 @@ jobs:
           }
           ROADSCAN_BETA9_END
           python3 "$RUNNER_TEMP/roadscan-beta/rs9_patch.py" mobile/android
+          cat > "$RUNNER_TEMP/roadscan-beta/rs10_patch.py" <<'ROADSCAN_BETA10_END'
+          from pathlib import Path
+          import sys
+          app=Path(sys.argv[1])/'app'
+          j=app/'src/main/java/ru/pilotguru/recorder'
+          def edit(p,pairs):
+           s=p.read_text(encoding='utf-8')
+           for a,b in pairs:
+            if s.count(a)!=1: raise RuntimeError(f'{p}: {s.count(a)} matches for {a[:80]}')
+            s=s.replace(a,b,1)
+           p.write_text(s,encoding='utf-8')
+          edit(j/'MainActivity.java',[
+           ('    private void updateSystemStatus() {', '''    private android.widget.Button startButton, stopButton;
+              private boolean gpsPromptShown;
+              private Location lastRawGps;
+              private boolean gpsEnabled() {
+                  LocationManager lm = getLocationManager();
+                  return lm != null && lm.isProviderEnabled(LocationManager.GPS_PROVIDER);
+              }
+              private void offerGpsSettings() {
+                  if (gpsPromptShown || !activityActive || gpsEnabled() || RoadScanBackgroundService.active || recorder.isRecording()) return;
+                  gpsPromptShown = true;
+                  new android.app.AlertDialog.Builder(this).setTitle("GPS is off")
+                      .setMessage("Enable Location in Android settings, then return to RoadScan. Recording requires three fresh GPS fixes with accuracy of 10 m or better.")
+                      .setPositiveButton("Location settings", (d,w) -> startActivity(new Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)))
+                      .setNegativeButton("Later", null).show();
+              }
+              private void updateCaptureButtons() {
+                  if (startButton == null || stopButton == null) return;
+                  boolean background = RoadScanBackgroundService.active;
+                  boolean busy = background || recorder.isRecording() || startingRecording || stoppingRecording;
+                  boolean waiting = readiness.isStartRequested();
+                  startButton.setEnabled(!busy && !waiting && !exportBusy && exportSession == null);
+                  startButton.setText(busy ? (background ? (RoadScanBackgroundService.recordingConfirmed ? "REC" : "BACKGROUND") : (recordingConfirmed ? "REC" : "STARTING")) : waiting ? "WAITING" : "START");
+                  startButton.setBackgroundColor(busy ? Color.rgb(180,30,30) : waiting ? Color.rgb(150,95,0) : Color.rgb(0,110,55));
+                  stopButton.setEnabled((busy || waiting) && !stoppingRecording);
+                  stopButton.setText(waiting && !busy ? "CANCEL" : "STOP");
+                  stopButton.setBackgroundColor(stopButton.isEnabled() ? Color.rgb(180,30,30) : Color.DKGRAY);
+                  if (textViewCoords != null && !background) {
+                      String diagnostic;
+                      if (!gpsEnabled()) diagnostic = "GPS OFF — enable Location";
+                      else if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) diagnostic = "GPS: precise permission required";
+                      else if (lastRawGps == null) diagnostic = "GPS: searching for satellite fix";
+                      else {
+                          double age = (SystemClock.elapsedRealtimeNanos() - lastRawGps.getElapsedRealtimeNanos()) / 1e9;
+                          diagnostic = String.format(Locale.US, "GPS: accuracy %s | age %.1f s | %s", lastRawGps.hasAccuracy() ? String.format(Locale.US,"%.1f m",lastRawGps.getAccuracy()) : "unknown", age, readiness.isGpsReady() ? "READY" : "need 3 fresh fixes <=10 m");
+                          if (lastRawGps.isFromMockProvider()) diagnostic = "GPS: mock location rejected";
+                      }
+                      textViewCoords.setText(diagnostic);
+                  }
+              }
+              private void updateSystemStatus() {'''),
+           ('public void onLocationChanged(Location location) {','public void onLocationChanged(Location location) {\n            lastRawGps = location == null ? null : new Location(location);'),
+           ('                publishRemote();','                publishRemote();\n                updateCaptureButtons();'),
+           ('        setContentView(R.layout.activity_main);','''        setContentView(R.layout.activity_main);
+                  startButton = (android.widget.Button) findViewById(R.id.roadscan_start);
+                  stopButton = (android.widget.Button) findViewById(R.id.roadscan_stop);
+                  startButton.setOnClickListener(v -> {
+                      if (!gpsEnabled()) { gpsPromptShown = false; offerGpsSettings(); return; }
+                      if (!hasAllPermissions()) { requestPermissions(necessaryPermissions, REQUEST_ALL_PERMISSIONS); return; }
+                      requestStartRecording(); updateCaptureButtons();
+                  });
+                  stopButton.setOnClickListener(v -> {
+                      if (RoadScanBackgroundService.active) stopBackgroundMode();
+                      else if (recorder.isRecording() || startingRecording) { stopRecording(); restartPreview(); }
+                      else if (readiness.isStartRequested()) cancelStartRequest();
+                      updateCaptureButtons();
+                  });'''),
+           ('        super.onResume();','        super.onResume();\n        if (hasAllPermissions()) mainHandler.post(() -> offerGpsSettings());'),
+           ('        readiness.reset();\n\n        persistentError', '        readiness.reset();\n        lastRawGps = null;\n\n        persistentError'),
+          ])
+          layout=app/'src/main/res/layout/activity_main.xml'
+          edit(layout,[('        android:src="@mipmap/icon_rec"','        android:visibility="gone"\n        android:src="@mipmap/icon_rec"'),('        android:layout_alignBottom="@id/btn_takepicture"\n        android:layout_toLeftOf="@id/btn_takepicture"','        android:layout_alignParentBottom="true"\n        android:layout_toLeftOf="@id/roadscan_start"'),('</RelativeLayout>','''    <Button android:id="@+id/roadscan_stop" android:layout_width="100dp" android:layout_height="52dp"
+                  android:layout_alignParentBottom="true" android:layout_alignParentEnd="true" android:layout_margin="8dp"
+                  android:text="STOP" android:textColor="#FFFFFF" android:background="#444444" android:enabled="false" />
+              <Button android:id="@+id/roadscan_start" android:layout_width="124dp" android:layout_height="52dp"
+                  android:layout_alignBottom="@id/roadscan_stop" android:layout_toStartOf="@id/roadscan_stop" android:layout_marginEnd="8dp"
+                  android:text="START" android:textColor="#FFFFFF" android:background="#006E37" />
+          </RelativeLayout>''')])
+          edit(app/'build.gradle',[('versionName "1.0-beta9"','versionName "1.0-beta10"'),('versionCode 18','versionCode 19')])
+          print('Beta 10 UI and GPS diagnostics applied')
+          ROADSCAN_BETA10_END
+          python3 "$RUNNER_TEMP/roadscan-beta/rs10_patch.py" mobile/android
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -1103,13 +1186,13 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta9-APK
+          name: RoadScan-Beta10-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta9-Android-Source
+          name: RoadScan-Beta10-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -1122,6 +1205,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta9-Test-Results
+          name: RoadScan-Beta10-Test-Results
           path: mobile/android/app/build/test-results/
           if-no-files-found: ignore
