@@ -1577,6 +1577,201 @@ jobs:
           ])
           ROADSCAN_BETA11_END
           python3 "$RUNNER_TEMP/roadscan-beta/rs11_patch.py" mobile/android
+      - name: Apply Beta 12 validated source overlay
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/roadscan-beta/rs12_patch.py" <<'ROADSCAN_BETA12_END'
+          from pathlib import Path
+          import sys
+          app=Path(sys.argv[1])/'app'
+          j=app/'src/main/java/ru/pilotguru/recorder'
+          def edit(p,old,new,n=1):
+              s=p.read_text(); assert s.count(old)==n,(p.name,old[:100],s.count(old)); p.write_text(s.replace(old,new))
+          p=j/'CaptureSettings.java'
+          start=p.read_text(); a=start.index('    final boolean hasPreferredProfile'); b=start.index('\n  }',a)
+          p.write_text(start[:a]+'''    int[] choices = {qualityProfile, CamcorderProfile.QUALITY_1080P,
+                  CamcorderProfile.QUALITY_720P, CamcorderProfile.QUALITY_480P, CamcorderProfile.QUALITY_LOW};
+              for (int choice : choices) if (choice >= 0 && CamcorderProfile.hasProfile(choice)) {
+                CamcorderProfile result = CamcorderProfile.get(choice);
+                if (result != null) return result;
+              }
+              throw new IllegalStateException("No supported camera profile");'''+start[b:])
+          edit(p,'SettingsConstants.PREF_RESOLUTIONS, "-1"','SettingsConstants.PREF_RESOLUTIONS, Integer.toString(CamcorderProfile.QUALITY_1080P)')
+          edit(app/'src/main/res/values/strings.xml','<string name="settings_res_default_value">4</string>','<string name="settings_res_default_value">6</string>')
+          p=j/'MainActivity.java'
+          edit(p,'        setContentView(R.layout.activity_main);','''        android.content.SharedPreferences upgradePrefs = PreferenceManager.getDefaultSharedPreferences(this);
+                  if (!upgradePrefs.getBoolean("roadscan_beta12_quality_initialized", false)) {
+                      int preferred = CamcorderProfile.hasProfile(CamcorderProfile.QUALITY_1080P) ? CamcorderProfile.QUALITY_1080P : CamcorderProfile.hasProfile(CamcorderProfile.QUALITY_720P) ? CamcorderProfile.QUALITY_720P : CamcorderProfile.QUALITY_480P;
+                      upgradePrefs.edit().putString(SettingsConstants.PREF_RESOLUTIONS, Integer.toString(preferred)).putBoolean("roadscan_beta12_quality_initialized", true).apply();
+                  }
+                  setContentView(R.layout.activity_main);''')
+          edit(p,'    private void updateCaptureButtons() {','''    private int gpsAlertState = -1;
+              private void updateCaptureButtons() {''')
+          edit(p,'        boolean background = RoadScanBackgroundService.active;','''        boolean background = RoadScanBackgroundService.active;
+                  TextView timer = findViewById(R.id.roadscan_timer);
+                  if (background) timer.setText(RoadScanBackgroundService.timerText);
+                  else if (recorder.isRecording()) {
+                      RecordingHealthMonitor h = recorder.getHealthMonitor();
+                      boolean good = readiness.isGpsReady();
+                      timer.setText("REC  " + durationText(h.getDurationMs()) + "  |  GPS " + (good ? "READY" : "NOT READY") + "  |  " + String.format(Locale.US,"%.1f MB",h.getVideoBytes()/1048576.0));
+                      timer.setTextColor(good ? Color.WHITE : WARNING_COLOR);
+                      int next = good ? 1 : 0;
+                      if (recordingConfirmed && gpsAlertState != next) {
+                          recorder.getSensorDataSaver().recordEvent(good ? "GPS_READY" : "GPS_NOT_READY", "GPS quality transition");
+                          if (!good) playWarningTone(); else if (gpsAlertState == 0) playStartTone();
+                          gpsAlertState = next;
+                      }
+                  } else { gpsAlertState = -1; timer.setText("READY TO SURVEY  |  GPS " + (readiness.isGpsReady() ? "READY" : "NOT READY")); timer.setTextColor(Color.WHITE); }
+                  if (background) timer.setTextColor(Color.WHITE);''')
+          edit(p,'    void exportSessionZip(File latest) {','''    private boolean exportDataOnly;
+              void exportSessionZip(File latest) { exportSessionZip(latest, false); }
+              void exportSessionZip(File latest, boolean dataOnly) {''')
+          edit(p,'        exportSession = latest;\n        Intent intent','        exportDataOnly = dataOnly;\n        exportSession = latest;\n        Intent intent')
+          edit(p,'"RoadScan-" + latest.getName() + ".zip"','"RoadScan-" + latest.getName() + (dataOnly ? "-data.zip" : ".zip")')
+          edit(p,'        exportBusy = true;\n        new Thread','''        exportBusy = true;
+                  final boolean dataOnly = exportDataOnly;
+                  final android.app.ProgressDialog progress = new android.app.ProgressDialog(this);
+                  progress.setTitle("Exporting session"); progress.setProgressStyle(android.app.ProgressDialog.STYLE_HORIZONTAL);
+                  progress.setMax(100); progress.setCancelable(false); progress.setMessage("Preparing files…"); progress.show();
+                  new Thread''')
+          edit(p,'                    byte[] buffer = new byte[65536];','''                    long total = 0; for (File f : files) if (exportable(f,dataOnly)) total += f.length();
+                              if (total == 0) throw new IOException("No files to export");
+                              long written = 0; int lastPercent = -1;
+                              byte[] buffer = new byte[65536];''')
+          edit(p,'                        if (!file.isFile() || file.getName().startsWith(".")) continue;','                        if (!exportable(file,dataOnly)) continue;')
+          edit(p,'                            int count; while ((count = input.read(buffer)) != -1) zip.write(buffer, 0, count);','''                            int count; while ((count = input.read(buffer)) != -1) {
+                                          zip.write(buffer, 0, count); written += count;
+                                          int percent = (int)Math.min(99, written * 100.0 / total);
+                                          if (percent != lastPercent) { lastPercent = percent; runOnUiThread(() -> { progress.setProgress(percent); progress.setMessage(file.getName()); }); }
+                                      }''')
+          edit(p,'            runOnUiThread(() -> { exportBusy = false; Toast.makeText(this, success ? "ZIP saved / ذخیره شد" : "Export failed; destination may be incomplete / خطای خروجی", Toast.LENGTH_LONG).show(); });','''            runOnUiThread(() -> { exportBusy = false; if (progress.isShowing()) progress.dismiss();
+                          if (isFinishing() || isDestroyed()) return;
+                          new android.app.AlertDialog.Builder(this).setTitle(success ? "Export complete" : "Export failed")
+                              .setMessage(success ? "Saved to: " + uri.toString() : "Destination may be incomplete. Original files retained.")
+                              .setPositiveButton("OK",null).show(); });''')
+          edit(p,'    private void restartPreview() {','''    private static boolean exportable(File file, boolean dataOnly) {
+                  return file.isFile() && !file.getName().startsWith(".") && (!dataOnly || !file.getName().toLowerCase(Locale.US).endsWith(".mp4"));
+              }
+              private void restartPreview() {''')
+          p=j/'RoadScanBackgroundService.java'
+          edit(p,'    static volatile String status = "IDLE";','''    static volatile String status = "IDLE";
+              static volatile String timerText = "BACKGROUND";
+              private int gpsAlertState = -1;''')
+          edit(p,'                    publish(h.getState().name(), h.getStatusMessage() + " | " + h.getDurationMs()/1000 + " s");','''                    long sec = h.getDurationMs()/1000;
+                              boolean good = readiness.isGpsReady();
+                              timerText = String.format(java.util.Locale.US,"REC %02d:%02d:%02d | GPS %s | %.1f MB",sec/3600,(sec/60)%60,sec%60,good?"READY":"NOT READY",h.getVideoBytes()/1048576.0);
+                              int next = good ? 1 : 0;
+                              if (confirmed && next != gpsAlertState) {
+                                  recorder.getSensorDataSaver().recordEvent(good?"GPS_READY":"GPS_NOT_READY","GPS quality transition");
+                                  if (tone != null && (!good || gpsAlertState == 0)) tone.startTone(good?ToneGenerator.TONE_PROP_ACK:ToneGenerator.TONE_PROP_NACK,500);
+                                  gpsAlertState = next;
+                              }
+                              publish(h.getState().name(), timerText + " | " + h.getStatusMessage());''')
+          p=j/'SensorDataSaver.java'
+          edit(p,'                    writeUniversalSensor(event);','''                    if (event.timestamp < sessionStartNanos || event.timestamp > SystemClock.elapsedRealtimeNanos()) return;
+                              writeUniversalSensor(event);''')
+          edit(p,'                int type = event.sensor.getType();\n\n                switch (type)','''                if (event.timestamp < sessionStartNanos || event.timestamp > SystemClock.elapsedRealtimeNanos()) return;
+                          int type = event.sensor.getType();
+          
+                          switch (type)''')
+          edit(p,'            int type = sensor.getType();\n\n            // Skip trigger-only sensors.','''            int type = sensor.getType();
+                      boolean all = android.preference.PreferenceManager.getDefaultSharedPreferences(parentActivity).getBoolean("roadscan_all_sensors",false);
+                      if (!all && type != Sensor.TYPE_ACCELEROMETER && type != Sensor.TYPE_GYROSCOPE && type != Sensor.TYPE_GRAVITY && type != Sensor.TYPE_LINEAR_ACCELERATION && type != Sensor.TYPE_GAME_ROTATION_VECTOR && type != Sensor.TYPE_ROTATION_VECTOR && type != Sensor.TYPE_PRESSURE && type != Sensor.TYPE_MAGNETIC_FIELD) continue;
+          
+                      // Skip trigger-only sensors.''')
+          edit(p,'                boolean valid = isValidGps(location);','''                if (time < sessionStartNanos || time > SystemClock.elapsedRealtimeNanos()) return;
+                          boolean valid = isValidGps(location);''')
+          p=app/'src/main/res/xml/preferences.xml'; s=p.read_text(); idx=s.rfind('</PreferenceScreen>'); assert idx>0; p.write_text(s[:idx]+'''    <CheckBoxPreference android:key="roadscan_all_sensors" android:title="Research mode — all sensors" android:summary="Off: road survey sensors only. Applies to the next recording." android:defaultValue="false" />
+          '''+s[idx:])
+          p=app/'src/main/res/layout/activity_main.xml';edit(p,'android:layout_weight="3" android:layout_height="match_parent"','android:layout_weight="4" android:layout_height="match_parent"');edit(p,'android:layout_weight="2" android:layout_height="match_parent"','android:layout_weight="1" android:layout_height="match_parent"')
+          edit(p,'    <TextView android:id="@+id/roadscan_storage_label"','''    <TextView android:id="@+id/roadscan_timer" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#FFFFFF" android:textSize="20sp" android:textStyle="bold" android:gravity="center" android:padding="4dp" android:text="READY TO SURVEY" />
+              <TextView android:id="@+id/roadscan_storage_label"''')
+          p=j/'SessionLibrary.java'
+          edit(p,'        return String.format(Locale.US, "%s\\n%s | %.1f MB | %.1f s\\n%s", dir.getName(), validity, video.length()/1048576.0, r.optLong("video_duration_ms",0)/1000.0, archiveStatus(dir));','''        long time = r.optLong("start_utc_ms",dir.lastModified());
+                  String date = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",Locale.US).format(new Date(time));
+                  return String.format(Locale.US, "%s | %s\\n%s | %dx%d | %.1f MiB\\n%s",date, formatDuration(r.optLong("video_duration_ms",0)),validity,r.optInt("width"),r.optInt("height"),video.length()/1048576.0,dir.getName());''')
+          edit(p,'        Arrays.sort(dirs, (x,y) -> y.getName().compareTo(x.getName()));','''        Arrays.sort(dirs, (x,y) -> { int c = Long.compare(report(y).optLong("start_utc_ms",y.lastModified()),report(x).optLong("start_utc_ms",x.lastModified())); return c != 0 ? c : y.getName().compareTo(x.getName()); });''')
+          edit(p,'for (int i=0;i<entries.length;i++) labels[i]=summary(entries[i]);','for (int i=0;i<entries.length;i++) labels[i]=(i==0 ? "LATEST • " : "")+summary(entries[i]);')
+          edit(p,'new StringBuilder(summary(dir)).append("\\n\\nLocal path:\\n")','new StringBuilder(summary(dir)).append("\\n").append(archiveStatus(dir)).append("\\n\\nLocal path:\\n")')
+          edit(p,'new String[]{"ZIP file", "Copy / retry to chosen folder"}','new String[]{"ZIP — video and data", "ZIP — data only", "Copy / retry to chosen folder"}')
+          edit(p,'else if(i==1 && !tree(a).isEmpty()) archive(a,dir);\n              else if(i==1) storage(a,root);','else if(i==1 && a instanceof MainActivity) ((MainActivity)a).exportSessionZip(dir,true);\n                else if(i==2 && !tree(a).isEmpty()) archive(a,dir);\n                else if(i==2) storage(a,root);')
+          s=p.read_text(); a=s.index('    private static void play(Activity a, File file)'); s=s[:a]+'''    private static String formatDuration(long ms) {
+                  long sec=Math.max(0,ms)/1000;
+                  return String.format(Locale.US,"%02d:%02d:%02d",sec/3600,(sec/60)%60,sec%60);
+              }
+              private static void play(Activity a, File file) {
+                  android.app.Dialog dialog = new android.app.Dialog(a,android.R.style.Theme_Material_NoActionBar_Fullscreen);
+                  android.widget.LinearLayout root = new android.widget.LinearLayout(a); root.setOrientation(1); root.setBackgroundColor(android.graphics.Color.BLACK);
+                  android.widget.FrameLayout holder = new android.widget.FrameLayout(a);
+                  VideoView view = new VideoView(a); holder.addView(view,new android.widget.FrameLayout.LayoutParams(-1,-1,android.view.Gravity.CENTER));
+                  root.addView(holder,new android.widget.LinearLayout.LayoutParams(-1,0,1));
+                  android.widget.SeekBar seek = new android.widget.SeekBar(a); root.addView(seek);
+                  android.widget.LinearLayout bar = new android.widget.LinearLayout(a); bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                  android.widget.Button toggle = new android.widget.Button(a); toggle.setText("Play"); bar.addView(toggle);
+                  android.widget.TextView time = new android.widget.TextView(a); time.setTextColor(android.graphics.Color.WHITE); time.setText("00:00:00 / --"); time.setGravity(android.view.Gravity.CENTER); bar.addView(time,new android.widget.LinearLayout.LayoutParams(0,-2,1));
+                  android.widget.Button close = new android.widget.Button(a); close.setText("Close"); bar.addView(close); root.addView(bar);
+                  dialog.setContentView(root); close.setOnClickListener(v->dialog.dismiss());
+                  Handler handler = new Handler(Looper.getMainLooper()); final boolean[] ready={false}, dragging={false};
+                  Runnable tick = new Runnable() { public void run() { if(!dialog.isShowing())return; if(ready[0]) { int pos=view.getCurrentPosition(), duration=view.getDuration(); if(!dragging[0])seek.setProgress(pos); time.setText(formatDuration(pos)+" / "+formatDuration(duration)); toggle.setText(view.isPlaying()?"Pause":"Play"); } handler.postDelayed(this,250); } };
+                  toggle.setOnClickListener(v->{if(ready[0]){if(view.isPlaying())view.pause();else view.start();}});
+                  seek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(android.widget.SeekBar s){dragging[0]=true;}public void onStopTrackingTouch(android.widget.SeekBar s){if(ready[0])view.seekTo(s.getProgress());dragging[0]=false;}public void onProgressChanged(android.widget.SeekBar s,int pos,boolean user){}});
+                  dialog.setOnDismissListener(d->{handler.removeCallbacks(tick);view.stopPlayback();});
+                  view.setOnPreparedListener(mp->{ready[0]=true;seek.setMax(Math.max(0,view.getDuration()));view.start();});
+                  view.setOnErrorListener((mp,what,extra)->{ready[0]=false;Toast.makeText(a,"Video playback error: "+what+"/"+extra,Toast.LENGTH_LONG).show();return true;});
+                  dialog.show(); view.setVideoPath(file.getAbsolutePath()); handler.post(tick);
+              }
+          }
+          ''';p.write_text(s)
+          p=j/'SensorAndVideoRecorder.java'; edit(p,'        SessionLibrary.archive(context, recordingDir);','''        DatasetTiming.write(recordingDir);
+                  SessionLibrary.archive(context, recordingDir);''')
+          edit(app/'build.gradle','versionName "1.0-beta11"','versionName "1.0-beta12"');edit(app/'build.gradle','versionCode 20','versionCode 21')
+          (j/'DatasetTiming.java').write_text('''package ru.pilotguru.recorder;
+          import java.io.*;
+          import android.media.MediaExtractor;
+          import android.media.MediaFormat;
+          import org.json.JSONObject;
+          final class DatasetTiming {
+              static void write(File dir) {
+                  if (dir == null || !dir.isDirectory()) return;
+                  File target = new File(dir,"dataset_timing.json");
+                  File temp = new File(dir,".dataset_timing.tmp");
+                  try {
+                      JSONObject out = new JSONObject();
+                      out.put("schema_version",1);
+                      out.put("video_file","video.mp4");
+                      out.put("metadata_storage","sidecar");
+                      out.put("encoded_frame_alignment_verified",false);
+                      out.put("timestamp_units","nanoseconds for sensor and camera elapsed clocks; microseconds for MP4 PTS");
+                      out.put("alignment_note","Camera callback timestamps are not proven to match encoded samples. First camera timestamp is a candidate anchor, not verified synchronization.");
+                      try (BufferedReader in = new BufferedReader(new FileReader(new File(dir,"frames.csv")))) {
+                          in.readLine(); String line, first=null,last=null; long count=0;
+                          while((line=in.readLine())!=null) { if(line.trim().isEmpty()) continue; if(first==null) first=line; last=line; count++; }
+                          out.put("camera_callback_count",count);
+                          if(first!=null) {
+                              String[] f=first.split(","), l=last.split(",");
+                              out.put("first_camera_elapsed_ns",Long.parseLong(f[2]));
+                              out.put("last_camera_elapsed_ns",Long.parseLong(l[2]));
+                              out.put("camera_clock_exact",Boolean.parseBoolean(f[4]));
+                          }
+                      } catch(Exception e) { out.put("camera_timing_error",e.toString()); }
+                      MediaExtractor extractor = new MediaExtractor();
+                      try {
+                          extractor.setDataSource(new File(dir,"video.mp4").getAbsolutePath());
+                          for(int i=0;i<extractor.getTrackCount();i++) {
+                              MediaFormat f=extractor.getTrackFormat(i); String mime=f.getString(MediaFormat.KEY_MIME);
+                              if(mime==null || !mime.startsWith("video/")) continue;
+                              out.put("video_codec",mime); out.put("encoded_width",f.getInteger(MediaFormat.KEY_WIDTH)); out.put("encoded_height",f.getInteger(MediaFormat.KEY_HEIGHT));
+                              extractor.selectTrack(i); out.put("first_encoded_sample_pts_us",extractor.getSampleTime()); break;
+                          }
+                      } catch(Exception e) { out.put("video_probe_error",e.toString()); } finally { extractor.release(); }
+                      try(FileOutputStream stream=new FileOutputStream(temp)) { stream.write(out.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8)); stream.getFD().sync(); }
+                      if(!temp.renameTo(target)) throw new IOException("Cannot publish timing report");
+                  } catch(Exception e) { android.util.Log.e("RoadScan","Timing report failed",e); }
+              }
+          }
+          ''')
+          ROADSCAN_BETA12_END
+          python3 "$RUNNER_TEMP/roadscan-beta/rs12_patch.py" mobile/android
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -1615,13 +1810,13 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta11-APK
+          name: RoadScan-Beta12-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta11-Android-Source
+          name: RoadScan-Beta12-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -1634,7 +1829,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta11-Test-Results
+          name: RoadScan-Beta12-Test-Results
           path: |
             mobile/android/app/build/test-results/
             mobile/android/roadscan-tools/beta11-policy-test.txt
