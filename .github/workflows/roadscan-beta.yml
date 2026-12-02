@@ -201,7 +201,7 @@ jobs:
           ('android.hardware.sensor.gyroscope" android:required="true"','android.hardware.sensor.gyroscope" android:required="false"'),
           ('android:allowBackup="true"','android:allowBackup="false"'),
           ('android:label="@string/app_name"','android:label="RoadScan Open"')])
-          edit(app/'build.gradle', [('compileSdkVersion 26','compileSdkVersion 28'),('targetSdkVersion 26','targetSdkVersion 28'),('versionName "0.1.5"','versionName "1.0-beta4"'),('versionCode 5','versionCode 13'),('android {','android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }')])
+          edit(app/'build.gradle', [('compileSdkVersion 26','compileSdkVersion 28'),('targetSdkVersion 26','targetSdkVersion 28'),('versionName "0.1.5"','versionName "1.0-beta5"'),('versionCode 5','versionCode 14'),('android {','android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }')])
           edit(j/'MainActivity.java', [
           ('private final File storageDir = new File(\n            Environment.getExternalStorageDirectory(),\n            "RoadScan-Open");','private File storageDir;'),
           ('recorder = new SensorAndVideoRecorder(this, storageDir);','''File external = getExternalFilesDir(null);
@@ -296,7 +296,7 @@ jobs:
                       }).setNegativeButton("Close / بستن", null).show();
               }
               private void displayStatus('''),
-          (r'"ROADSCAN\n" + text',r'"ROADSCAN\n" + (persianUi() ? RoadScanLanguage.fa(text) : text)'),
+          (r'"ROADSCAN\n" + text',r'"ROADSCAN OPEN\nArka Taraz Consulting Engineers\n" + (persianUi() ? RoadScanLanguage.fa(text) : text)'),
           ])
           (j/'RoadScanLanguage.java').write_bytes((assets/'RoadScanLanguage.java').read_bytes())
           # Prevent duplicate export and session start while an export is in progress.
@@ -598,13 +598,13 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta4-APK
+          name: RoadScan-Beta5-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta4-Android-Source
+          name: RoadScan-Beta5-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -616,6 +616,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta4-Test-Results
+          name: RoadScan-Beta5-Test-Results
           path: mobile/android/app/build/test-results/
           if-no-files-found: ignore
