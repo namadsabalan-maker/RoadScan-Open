@@ -201,7 +201,7 @@ jobs:
           ('android.hardware.sensor.gyroscope" android:required="true"','android.hardware.sensor.gyroscope" android:required="false"'),
           ('android:allowBackup="true"','android:allowBackup="false"'),
           ('android:label="@string/app_name"','android:label="RoadScan Open"')])
-          edit(app/'build.gradle', [('compileSdkVersion 26','compileSdkVersion 28'),('targetSdkVersion 26','targetSdkVersion 28'),('versionName "0.1.5"','versionName "1.0-beta5"'),('versionCode 5','versionCode 14'),('android {','android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }')])
+          edit(app/'build.gradle', [('compileSdkVersion 26','compileSdkVersion 28'),('targetSdkVersion 26','targetSdkVersion 28'),('versionName "0.1.5"','versionName "1.0-beta6"'),('versionCode 5','versionCode 15'),('android {','android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }')])
           edit(j/'MainActivity.java', [
           ('private final File storageDir = new File(\n            Environment.getExternalStorageDirectory(),\n            "RoadScan-Open");','private File storageDir;'),
           ('recorder = new SensorAndVideoRecorder(this, storageDir);','''File external = getExternalFilesDir(null);
@@ -265,6 +265,7 @@ jobs:
                               byte[] buffer = new byte[65536];
                               for (File file : files) {
                                   if (!file.isFile()) continue;
+                                  zip.setLevel(file.getName().endsWith(".mp4") ? 0 : 3);
                                   zip.putNextEntry(new java.util.zip.ZipEntry(file.getName()));
                                   try (java.io.InputStream input = new java.io.FileInputStream(file)) {
                                       int count; while ((count = input.read(buffer)) != -1) zip.write(buffer, 0, count);
@@ -556,6 +557,56 @@ jobs:
               }
           }
           ROADSCAN_END_FILE
+          mkdir -p mobile/android/roadscan-tools
+          cat > mobile/android/roadscan-tools/roadscan-overlay.py <<'ROADSCAN_END_FILE'
+          #!/usr/bin/env python3
+          """Create a separate GPS-captioned video from an exported RoadScan session."""
+          import argparse
+          import shutil
+          import subprocess
+          import tempfile
+          from pathlib import Path
+          
+          
+          def render(session):
+              session = Path(session).resolve()
+              source = session / 'video.mp4'
+              captions = session / 'coordinates.srt'
+              output = session / 'video_coordinates.mp4'
+              if not source.is_file() or not captions.is_file() or not captions.read_text(encoding='utf-8-sig').strip():
+                  raise ValueError('Session needs video.mp4 and a nonempty coordinates.srt')
+              if output.exists():
+                  raise FileExistsError('video_coordinates.mp4 already exists; original and existing output preserved')
+              ffmpeg = shutil.which('ffmpeg')
+              if not ffmpeg:
+                  raise RuntimeError('FFmpeg must be installed and on PATH')
+              # Fixed local names avoid filter escaping issues with arbitrary session paths.
+              with tempfile.TemporaryDirectory(prefix='.roadscan-', dir=session) as tmp:
+                  tmp = Path(tmp)
+                  shutil.copyfile(captions, tmp / 'coordinates.srt')
+                  rendered = tmp / 'rendered.mp4'
+                  subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-n', '-i', str(source),
+                                  '-map', '0:v:0', '-map', '0:a?', '-vf',
+                                  "subtitles=coordinates.srt:force_style='Alignment=2,FontSize=18,Outline=2'",
+                                  '-c:v', 'libx264', '-preset', 'fast', '-crf', '18',
+                                  '-c:a', 'aac', '-movflags', '+faststart', str(rendered)],
+                                 cwd=tmp, check=True)
+                  # Exclusive creation: never overwrite existing exports even on concurrent invocation.
+                  import os
+                  os.link(rendered, output)
+              return output
+          
+          
+          if __name__ == '__main__':
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('session', help='Extracted session directory')
+              args = parser.parse_args()
+              try:
+                  print(render(args.session))
+              except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+                  parser.exit(1, f'RoadScan export failed: {exc}\n')
+          ROADSCAN_END_FILE
+          python3 -m py_compile mobile/android/roadscan-tools/roadscan-overlay.py
           python3 "$RUNNER_TEMP/roadscan-beta/apply_beta.py" .
       - name: Setup Java 17
         uses: actions/setup-java@v5
@@ -598,24 +649,25 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta5-APK
+          name: RoadScan-Beta6-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta5-Android-Source
+          name: RoadScan-Beta6-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
             mobile/android/build.gradle
             mobile/android/settings.gradle
             mobile/android/gradle.properties
+            mobile/android/roadscan-tools/roadscan-overlay.py
           if-no-files-found: error
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta5-Test-Results
+          name: RoadScan-Beta6-Test-Results
           path: mobile/android/app/build/test-results/
           if-no-files-found: ignore
