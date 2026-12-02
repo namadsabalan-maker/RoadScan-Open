@@ -201,7 +201,7 @@ jobs:
           ('android.hardware.sensor.gyroscope" android:required="true"','android.hardware.sensor.gyroscope" android:required="false"'),
           ('android:allowBackup="true"','android:allowBackup="false"'),
           ('android:label="@string/app_name"','android:label="RoadScan Open"')])
-          edit(app/'build.gradle', [('compileSdkVersion 26','compileSdkVersion 28'),('targetSdkVersion 26','targetSdkVersion 28'),('versionName "0.1.5"','versionName "1.0-beta3"'),('versionCode 5','versionCode 12'),('android {','android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }')])
+          edit(app/'build.gradle', [('compileSdkVersion 26','compileSdkVersion 28'),('targetSdkVersion 26','targetSdkVersion 28'),('versionName "0.1.5"','versionName "1.0-beta4"'),('versionCode 5','versionCode 13'),('android {','android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }')])
           edit(j/'MainActivity.java', [
           ('private final File storageDir = new File(\n            Environment.getExternalStorageDirectory(),\n            "RoadScan-Open");','private File storageDir;'),
           ('recorder = new SensorAndVideoRecorder(this, storageDir);','''File external = getExternalFilesDir(null);
@@ -281,6 +281,27 @@ jobs:
               }
           
               private void restartPreview() {'''),
+          ])
+          edit(j/'MainActivity.java', [
+          ('"Export latest session ZIP / خروجی آخرین برداشت"','"Export latest session ZIP / خروجی آخرین برداشت", "Language / زبان"'),
+          ('if (which == 5)', 'if (which == 7) { chooseLanguage(); return; } if (which == 5)'),
+          ('    private void displayStatus(', '''    private boolean persianUi() {
+                  return PreferenceManager.getDefaultSharedPreferences(this).getBoolean("roadscan_persian", false);
+              }
+              private void chooseLanguage() {
+                  new android.app.AlertDialog.Builder(this).setTitle("Language / زبان")
+                      .setSingleChoiceItems(new String[]{"English", "فارسی"}, persianUi() ? 1 : 0, (d,i) -> {
+                          PreferenceManager.getDefaultSharedPreferences(this).edit().putBoolean("roadscan_persian", i == 1).apply();
+                          d.dismiss(); updateSystemStatus();
+                      }).setNegativeButton("Close / بستن", null).show();
+              }
+              private void displayStatus('''),
+          (r'"ROADSCAN\n" + text',r'"ROADSCAN\n" + (persianUi() ? RoadScanLanguage.fa(text) : text)'),
+          ])
+          (j/'RoadScanLanguage.java').write_bytes((assets/'RoadScanLanguage.java').read_bytes())
+          # Prevent duplicate export and session start while an export is in progress.
+          edit(j/'MainActivity.java', [
+          ('private void requestStartRecording() {','private void requestStartRecording() {\n        if (exportBusy || exportSession != null) { Toast.makeText(this, "Export in progress / خروجی در حال ذخیره", Toast.LENGTH_SHORT).show(); return; }'),
           ])
           print('RoadScan beta overlay applied successfully')
           ROADSCAN_END_FILE
@@ -494,6 +515,47 @@ jobs:
               }
           }
           ROADSCAN_END_FILE
+          cat > "$RUNNER_TEMP/roadscan-beta/RoadScanLanguage.java" <<'ROADSCAN_END_FILE'
+          package ru.pilotguru.recorder;
+          final class RoadScanLanguage {
+              private RoadScanLanguage() {}
+              static String fa(String text) {
+                  if (text == null) return "";
+                  String[][] terms = {
+                      {"WAITING FOR VALID GPS AND SENSORS", "در انتظار GPS معتبر و سنسورها"},
+                      {"VERIFYING RECORDING", "در حال بررسی ضبط"},
+                      {"STARTING RECORDING", "در حال شروع ضبط"},
+                      {"STARTING CAMERA", "در حال راه‌اندازی دوربین"},
+                      {"STOPPING - SAVING FILES", "در حال پایان ضبط و ذخیره فایل‌ها"},
+                      {"SAVING FILES", "در حال ذخیره فایل‌ها"},
+                      {"RECORDING SAVED", "ضبط ذخیره شد"},
+                      {"RECORDING INCOMPLETE", "ضبط ناقص است"},
+                      {"CAMERA DISCONNECTED", "ارتباط دوربین قطع شد"},
+                      {"MONITOR ERROR", "خطای پایش"},
+                      {"INITIALIZING", "در حال آماده‌سازی"},
+                      {"READY", "آماده"}, {"REC ", "ضبط "},
+                      {"Sensors ", "سنسورها "}, {"Video ", "ویدئو "},
+                      {"Free ", "فضای آزاد "}, {"Battery ", "باتری "}
+                  };
+                  for (String[] pair : terms) text = text.replace(pair[0], pair[1]);
+                  return text;
+              }
+          }
+          ROADSCAN_END_FILE
+          cat > "$RUNNER_TEMP/roadscan-beta/RoadScanLanguageTest.java" <<'ROADSCAN_END_FILE'
+          package ru.pilotguru.recorder;
+          public class RoadScanLanguageTest {
+              private static void check(boolean x) { if (!x) throw new AssertionError(); }
+              public static void main(String[] args) {
+                  check(RoadScanLanguage.fa("READY | GPS 3.2 m").equals("آماده | GPS 3.2 m"));
+                  check(RoadScanLanguage.fa("REC 00:00:01 | 30 FPS").contains("00:00:01"));
+                  check(RoadScanLanguage.fa("RECORDING SAVED").equals("ضبط ذخیره شد"));
+                  check(RoadScanLanguage.fa("UNKNOWN").equals("UNKNOWN"));
+                  check(RoadScanLanguage.fa(null).equals(""));
+                  System.out.println("RoadScanLanguageTest passed (5 assertions)");
+              }
+          }
+          ROADSCAN_END_FILE
           python3 "$RUNNER_TEMP/roadscan-beta/apply_beta.py" .
       - name: Setup Java 17
         uses: actions/setup-java@v5
@@ -508,6 +570,8 @@ jobs:
           java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.RemoteSelfTest
           javac -source 8 -target 8 -d "$RUNNER_TEMP/roadscan-test" "$RUNNER_TEMP/roadscan-beta/StartupPolicy.java" "$RUNNER_TEMP/roadscan-beta/StartupPolicyTest.java"
           java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.StartupPolicyTest
+          javac -encoding UTF-8 -source 8 -target 8 -d "$RUNNER_TEMP/roadscan-test" "$RUNNER_TEMP/roadscan-beta/RoadScanLanguage.java" "$RUNNER_TEMP/roadscan-beta/RoadScanLanguageTest.java"
+          java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.RoadScanLanguageTest
       - name: Install Android SDK directly
         shell: bash
         run: |
@@ -534,13 +598,13 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta3-APK
+          name: RoadScan-Beta4-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta3-Android-Source
+          name: RoadScan-Beta4-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -552,6 +616,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta3-Test-Results
+          name: RoadScan-Beta4-Test-Results
           path: mobile/android/app/build/test-results/
           if-no-files-found: ignore
