@@ -1772,6 +1772,401 @@ jobs:
           ''')
           ROADSCAN_BETA12_END
           python3 "$RUNNER_TEMP/roadscan-beta/rs12_patch.py" mobile/android
+      - name: Apply Beta 13 timing overlay
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/roadscan-beta/rs13_patch.py" <<'ROADSCAN_BETA13_END'
+          from pathlib import Path
+          import sys
+          app=Path(sys.argv[1])/'app'
+          j=app/'src/main/java/ru/pilotguru/recorder'
+          def edit(p, old, new):
+              s=p.read_text(); assert s.count(old)==1,(p.name, old[:120],s.count(old)); p.write_text(s.replace(old,new))
+          # Paired monotonic / civil time observations. Preserve raw provider timestamps.
+          (j/'ClockAnchor.java').write_bytes(Path(__file__).with_name('ClockAnchor.java').read_bytes())
+          (j/'DatasetTiming.java').write_bytes(Path(__file__).with_name('DatasetTiming.java').read_bytes())
+          p=j/'SensorDataSaver.java'
+          edit(p,'    private long sessionStartUtcMillis;','    private long sessionStartUtcMillis;\n    private ClockAnchor sessionClock;')
+          edit(p,'''            sessionStartNanos =
+                              SystemClock.elapsedRealtimeNanos();
+          
+                      sessionStartUtcMillis =
+                              System.currentTimeMillis();''','''            sessionClock = ClockAnchor.capture();
+                      sessionStartNanos = sessionClock.elapsedNs;
+                      sessionStartUtcMillis = sessionClock.utcMs;''')
+          edit(p,'+ "vertical_accuracy_m,gps_valid");','+ "vertical_accuracy_m,gps_valid,device_utc_estimate_ms,gps_minus_device_utc_ms,vertical_accuracy_available");')
+          edit(p,'''                writer.name("utc_ms")
+                                  .value(location.getTime());''','''                long estimatedUtc = sessionClock.estimateUtcMs(time);
+                          writer.name("utc_ms").value(location.getTime());
+                          writer.name("device_utc_estimate_ms").value(estimatedUtc);
+                          writer.name("gps_minus_device_utc_ms").value(location.getTime() - estimatedUtc);
+                          writer.name("vertical_accuracy_available").value(verticalAccuracy != null);''')
+          edit(p,'''                        verticalAccuracy,
+                                  valid);''','''                        verticalAccuracy,
+                                  valid,
+                                  estimatedUtc,
+                                  location.getTime() - estimatedUtc,
+                                  verticalAccuracy != null);''')
+          edit(p,'''            writer.name("session_start_elapsed_ns")
+                              .value(sessionStartNanos);''','''            writer.name("session_start_elapsed_ns").value(sessionStartNanos);
+                      writer.name("session_clock_pair_uncertainty_ns").value(sessionClock.uncertaintyNs);
+                      writer.name("utc_estimate_note").value("Device wall clock projection, not GNSS-disciplined UTC. Use elapsed nanoseconds for sensor alignment.");''')
+          edit(p,'            writer.name("schema_version").value(1);','            writer.name("schema_version").value(2);')
+          p=j/'SensorAndVideoRecorder.java'
+          edit(p,'    private long recordingStartUtcMs;','''    private long recordingStartUtcMs;
+              private ClockAnchor recorderStartClock;
+              private ClockAnchor recorderStopClock;
+              private long recorderStartReturnNs;''')
+          edit(p,'''            recordingStartNanos =
+                              SystemClock.elapsedRealtimeNanos();
+          
+                      videoRecorder.start();''','''            recorderStartClock = ClockAnchor.capture();
+                      recordingStartNanos = recorderStartClock.elapsedNs;
+                      recordingStartUtcMs = recorderStartClock.utcMs;
+                      videoRecorder.start();
+                      recorderStartReturnNs = SystemClock.elapsedRealtimeNanos();''')
+          edit(p,'        recordingEndNanos = 0;','''        recordingEndNanos = 0;
+                  recorderStartClock = null;
+                  recorderStopClock = null;
+                  recorderStartReturnNs = 0;''')
+          edit(p,'''        recordingEndNanos =
+                          SystemClock.elapsedRealtimeNanos();''','''        recorderStopClock = ClockAnchor.capture();
+                  recordingEndNanos = recorderStopClock.elapsedNs;''')
+          edit(p,'''            writer.name("end_elapsed_ns")
+                              .value(recordingEndNanos);''','''            writer.name("end_elapsed_ns").value(recordingEndNanos);
+                      writer.name("clock_pair_version").value(2);
+                      writer.name("start_clock_pair_valid").value(recorderStartClock != null);
+                      writer.name("start_clock_pair_uncertainty_ns").value(recorderStartClock == null ? null : Long.valueOf(recorderStartClock.uncertaintyNs));
+                      writer.name("recorder_start_return_elapsed_ns").value(recorderStartReturnNs);
+                      writer.name("stop_utc_ms").value(recorderStopClock == null ? null : Long.valueOf(recorderStopClock.utcMs));
+                      writer.name("stop_clock_pair_uncertainty_ns").value(recorderStopClock == null ? null : Long.valueOf(recorderStopClock.uncertaintyNs));
+                      writer.name("start_time_definition").value("Recorder start command, not the first encoded frame");''')
+          # No video engine replacement, no hidden background transcoding.
+          p=j/'SessionLibrary.java'
+          edit(p,'        String err = r.optString("error_message", "");','''        message.append("\\nVideo/sensor alignment: not yet verified. See dataset_timing.json and the desktop sync audit.");
+                  String err = r.optString("error_message", "");''')
+          edit(app/'build.gradle','versionName "1.0-beta12"','versionName "1.0-beta13"')
+          edit(app/'build.gradle','versionCode 21','versionCode 22')
+          print('Beta 13 clock anchors and synchronization diagnostics applied')
+          test=app/'src/test/java/ru/pilotguru/recorder/ClockAnchorTest.java'
+          test.parent.mkdir(parents=True,exist_ok=True)
+          test.write_bytes(Path(__file__).with_name('ClockAnchorTest.java').read_bytes())
+          ROADSCAN_BETA13_END
+          cat > "$RUNNER_TEMP/roadscan-beta/ClockAnchor.java" <<'ROADSCAN_BETA13_END'
+          package ru.pilotguru.recorder;
+          
+          import android.os.SystemClock;
+          
+          /** Pairs two clocks; this does not certify absolute UTC accuracy. */
+          final class ClockAnchor {
+              final long elapsedNs, utcMs, uncertaintyNs;
+              ClockAnchor(long beforeNs, long wallMs, long afterNs) {
+                  elapsedNs = beforeNs + (afterNs-beforeNs)/2;
+                  utcMs = wallMs;
+                  uncertaintyNs = (afterNs-beforeNs+1)/2 + 1000000L;
+              }
+              static ClockAnchor capture() {
+                  long before = SystemClock.elapsedRealtimeNanos();
+                  long wall = System.currentTimeMillis();
+                  long after = SystemClock.elapsedRealtimeNanos();
+                  return new ClockAnchor(before,wall,after);
+              }
+              long estimateUtcMs(long elapsed) {
+                  return utcMs + Math.round((elapsed-elapsedNs)/1000000.0);
+              }
+          }
+          ROADSCAN_BETA13_END
+          cat > "$RUNNER_TEMP/roadscan-beta/DatasetTiming.java" <<'ROADSCAN_BETA13_END'
+          package ru.pilotguru.recorder;
+          
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import android.media.MediaExtractor;
+          import android.media.MediaFormat;
+          import org.json.JSONObject;
+          
+          /** Lightweight post-capture diagnostics. Never asserts an unproven MP4 epoch. */
+          final class DatasetTiming {
+              private DatasetTiming() {}
+              private static String field(String[] a, int i) {
+                  String v=a[i].trim();
+                  return v.startsWith("\"") && v.endsWith("\"") ? v.substring(1,v.length()-1) : v;
+              }
+              private static JSONObject readJson(File f) throws Exception {
+                  StringBuilder b=new StringBuilder();
+                  try(BufferedReader r=new BufferedReader(new FileReader(f))) {
+                      String s; while((s=r.readLine())!=null) b.append(s);
+                  }
+                  return new JSONObject(b.toString());
+              }
+              private static void camera(File dir, JSONObject out) throws Exception {
+                  try(BufferedReader r=new BufferedReader(new FileReader(new File(dir,"frames.csv")))) {
+                      r.readLine(); String line; long count=0,first=0,last=0,prevId=0,gaps=0,nonIncreasing=0,nonIncreasingId=0,longGaps=0,maxInterval=0; boolean exact=true;
+                      while((line=r.readLine())!=null) {
+                          if(line.trim().isEmpty()) continue;
+                          String[] a=line.split(",",-1);
+                          long id=Long.parseLong(field(a,0)), t=Long.parseLong(field(a,2));
+                          exact &= Boolean.parseBoolean(field(a,4));
+                          if(count==0) first=t;
+                          else {
+                              long dt=t-last;
+                              if(dt<=0) nonIncreasing++;
+                              if(dt>50000000L) longGaps++;
+                              maxInterval=Math.max(maxInterval,dt);
+                              if(id>prevId+1) gaps+=id-prevId-1;
+                              if(id<=prevId) nonIncreasingId++;
+                          }
+                          count++; prevId=id; last=t;
+                      }
+                      out.put("camera_callback_count",count);
+                      out.put("camera_clock_realtime",count>0 && exact);
+                      out.put("camera_callback_missing_ids",gaps);
+                      out.put("camera_callback_nonincreasing_times",nonIncreasing);
+                      out.put("camera_callback_nonincreasing_ids",nonIncreasingId);
+                      out.put("camera_callback_intervals_over_50ms",longGaps);
+                      out.put("max_camera_callback_interval_ns",maxInterval);
+                      if(count>0) {
+                          out.put("first_camera_elapsed_ns",first); out.put("last_camera_elapsed_ns",last);
+                          out.put("camera_callback_span_ns",last-first);
+                      }
+                  }
+              }
+              private static void gps(File dir,JSONObject out) throws Exception {
+                  try(BufferedReader r=new BufferedReader(new FileReader(new File(dir,"locations.csv")))) {
+                      r.readLine(); String line; long n=0,valid=0,available=0,missing=0; double mean=0,m2=0,min=Double.POSITIVE_INFINITY,max=Double.NEGATIVE_INFINITY,verticalMin=Double.POSITIVE_INFINITY,verticalMax=Double.NEGATIVE_INFINITY;
+                      while((line=r.readLine())!=null) {
+                          if(line.trim().isEmpty()) continue;
+                          String[] a=line.split(",",-1);
+                          double offset=Double.parseDouble(field(a,12)); n++;
+                          double d=offset-mean; mean+=d/n; m2+=d*(offset-mean); min=Math.min(min,offset); max=Math.max(max,offset);
+                          if(Boolean.parseBoolean(field(a,10))) valid++;
+                          String v=field(a,9);
+                          if(v.isEmpty()) missing++; else {double acc=Double.parseDouble(v); if(Double.isNaN(acc)||Double.isInfinite(acc)||acc<0) missing++; else {available++; verticalMin=Math.min(verticalMin,acc);verticalMax=Math.max(verticalMax,acc);}}
+                      }
+                      JSONObject g=new JSONObject(); g.put("samples",n);g.put("valid_samples",valid);
+                      if(n>0){g.put("gps_minus_device_utc_mean_ms",mean);g.put("gps_minus_device_utc_min_ms",min);g.put("gps_minus_device_utc_max_ms",max);g.put("gps_minus_device_utc_stddev_ms",Math.sqrt(Math.max(0,m2/n)));}
+                      g.put("vertical_accuracy_available_count",available);g.put("vertical_accuracy_missing_count",missing);
+                      if(available>0){g.put("vertical_accuracy_min_m",verticalMin);g.put("vertical_accuracy_max_m",verticalMax);}
+                      g.put("vertical_accuracy_note","Reported by location provider; do not infer road grade accuracy from altitude alone.");
+                      out.put("gps_clock_and_height",g);
+                  }
+              }
+              static void write(File dir) {
+                  if(dir==null || !dir.isDirectory())return;
+                  File target=new File(dir,"dataset_timing.json"),temp=new File(dir,".dataset_timing.tmp");
+                  try {
+                      JSONObject out=new JSONObject();out.put("schema_version",2);out.put("video_file","video.mp4");out.put("metadata_storage","sidecar");
+                      out.put("encoded_frame_alignment_verified",false);
+                      out.put("alignment_status","UNVERIFIED_MP4_EPOCH");
+                      out.put("alignment_note","Camera callback timestamps and MP4 presentation timestamps may use different epochs. No first-frame offset is silently assumed.");
+                      out.put("timestamp_units","elapsed and camera timestamps: ns; device/GPS UTC: ms; MP4 PTS: us");
+                      try {JSONObject m=readJson(new File(dir,"metadata.json"));out.put("session_start_elapsed_ns",m.getLong("session_start_elapsed_ns"));out.put("session_start_utc_ms",m.getLong("session_start_utc_ms"));out.put("session_clock_pair_uncertainty_ns",m.getLong("session_clock_pair_uncertainty_ns"));}catch(Exception e){out.put("session_clock_error",e.toString());}
+                      try {JSONObject v=readJson(new File(dir,"recording_validation.json"));if(v.optBoolean("start_clock_pair_valid")&&!v.isNull("stop_utc_ms")){long elapsed=v.getLong("end_elapsed_ns")-v.getLong("start_elapsed_ns");long civil=v.getLong("stop_utc_ms")-v.getLong("start_utc_ms");out.put("device_wall_minus_elapsed_change_ms",civil-elapsed/1000000.0);} }catch(Exception e){out.put("recorder_clock_error",e.toString());}
+                      try{camera(dir,out);}catch(Exception e){out.put("camera_timing_error",e.toString());}
+                      try{gps(dir,out);}catch(Exception e){out.put("gps_timing_error",e.toString());}
+                      MediaExtractor ex=new MediaExtractor();
+                      try{
+                          ex.setDataSource(new File(dir,"video.mp4").getAbsolutePath());
+                          for(int i=0;i<ex.getTrackCount();i++){
+                              MediaFormat f=ex.getTrackFormat(i);String mime=f.getString(MediaFormat.KEY_MIME);
+                              if(mime==null || !mime.startsWith("video/"))continue;
+                              out.put("video_codec",mime);out.put("encoded_width",f.getInteger(MediaFormat.KEY_WIDTH));out.put("encoded_height",f.getInteger(MediaFormat.KEY_HEIGHT));
+                              if(f.containsKey(MediaFormat.KEY_DURATION))out.put("encoded_track_duration_us",f.getLong(MediaFormat.KEY_DURATION));
+                              ex.selectTrack(i);out.put("first_encoded_sample_pts_us",ex.getSampleTime());break;
+                          }
+                      }catch(Exception e){out.put("video_probe_error",e.toString());}finally{ex.release();}
+                      try(FileOutputStream stream=new FileOutputStream(temp)){stream.write(out.toString(2).getBytes(StandardCharsets.UTF_8));stream.getFD().sync();}
+                      if(!temp.renameTo(target))throw new IOException("Cannot publish timing report");
+                  }catch(Exception e){android.util.Log.e("RoadScan","Timing report failed",e);}
+              }
+          }
+          ROADSCAN_BETA13_END
+          cat > "$RUNNER_TEMP/roadscan-beta/ClockAnchorTest.java" <<'ROADSCAN_BETA13_END'
+          package ru.pilotguru.recorder;
+          
+          import org.junit.Test;
+          import static org.junit.Assert.assertEquals;
+          
+          public class ClockAnchorTest {
+              @Test public void midpointAndProjection() {
+                  ClockAnchor a = new ClockAnchor(1000000000L, 1700000000000L, 1000200000L);
+                  assertEquals(1000100000L,a.elapsedNs);
+                  assertEquals(1100000L,a.uncertaintyNs);
+                  assertEquals(1700000000123L,a.estimateUtcMs(1123100000L));
+                  assertEquals(1699999999877L,a.estimateUtcMs(877100000L));
+              }
+              @Test public void noLossOfLargeAbsoluteTimestamp() {
+                  ClockAnchor a=new ClockAnchor(751601611338164L,1796229042782L,751601611338164L);
+                  assertEquals(1796236242782L,a.estimateUtcMs(a.elapsedNs+7200000000000L));
+              }
+          }
+          ROADSCAN_BETA13_END
+          python3 "$RUNNER_TEMP/roadscan-beta/rs13_patch.py" mobile/android
+          mkdir -p mobile/android/roadscan-tools
+          cat > mobile/android/roadscan-tools/roadscan-sync-audit.py <<'ROADSCAN_BETA13_END'
+          #!/usr/bin/env python3
+          """RoadScan: read-only dataset timing audit. No automatic claim of absolute MP4 synchronization."""
+          import argparse
+          import csv
+          import json
+          import math
+          from pathlib import Path
+          import shutil
+          import statistics
+          import subprocess
+          from decimal import Decimal
+          
+          
+          def json_file(path):
+              with path.open(encoding='utf-8-sig') as f:
+                  return json.load(f)
+          
+          
+          def rows(path):
+              with path.open(newline='', encoding='utf-8-sig') as f:
+                  yield from csv.DictReader(f)
+          
+          
+          def intervals(times):
+              if not times:
+                  return {'count': 0}
+              d = [b-a for a,b in zip(times,times[1:])]
+              return {'count':len(times), 'first_ns':times[0], 'last_ns':times[-1],
+                      'span_ns':times[-1]-times[0], 'nonincreasing':sum(x<=0 for x in d),
+                      'intervals_over_50ms':sum(x>50_000_000 for x in d),
+                      'median_interval_ns':statistics.median(d) if d else None,
+                      'max_interval_ns':max(d) if d else None}
+          
+          
+          def camera_csv(path):
+              times=[]; ids=[]; exact=True
+              for r in rows(path):
+                  ids.append(int(r['frame_id']))
+                  times.append(int(r['estimated_elapsed_timestamp_ns']))
+                  exact &= r['clock_exact'].lower()=='true'
+              info=intervals(times)
+              info.update(camera_clock_realtime=bool(times) and exact,
+                          missing_ids=sum(max(0,b-a-1) for a,b in zip(ids,ids[1:])),
+                          nonincreasing_ids=sum(b<=a for a,b in zip(ids,ids[1:])))
+              return times, info
+          
+          
+          def video_packets(path, ffprobe):
+              # Read presentation timestamps of encoded packets, not decoded pixel content.
+              command=[ffprobe,'-v','error','-select_streams','v:0','-show_packets',
+                       '-show_entries','packet=pts_time','-of','json',str(path)]
+              result=subprocess.run(command,check=True,capture_output=True,text=True)
+              packets=json.loads(result.stdout).get('packets',[])
+              known=[int(Decimal(p['pts_time'])*Decimal(1_000_000_000)) for p in packets
+                     if p.get('pts_time') not in (None,'N/A')]
+              # Packet order can be decode order when the codec has B-frames.
+              known.sort()
+              return known, len(packets)-len(known)
+          
+          
+          def compare_relative(camera, encoded, cam_info, missing):
+              result={'absolute_alignment_verified':False,'status':'UNVERIFIED_ABSOLUTE_EPOCH',
+                      'note':'Even identical relative intervals do not establish which camera exposure produced the first encoded sample.'}
+              if not camera or not encoded or len(camera)!=len(encoded) or missing or cam_info['nonincreasing'] or cam_info['missing_ids'] or cam_info['nonincreasing_ids'] or not cam_info['camera_clock_realtime'] or any(b<=a for a,b in zip(encoded,encoded[1:])):
+                  result['relative_comparison']='REFUSED: missing, unequal, non-monotonic or unverified-clock records'
+                  return result
+              errors=[abs((x-camera[0])-(y-encoded[0])) for x,y in zip(camera,encoded)]
+              result.update(relative_comparison='CONSISTENT_WITH_10MS_TARGET' if max(errors)<=10_000_000 else 'EXCEEDS_10MS_TARGET',
+                            relative_max_error_ms=max(errors)/1e6,relative_median_error_ms=statistics.median(errors)/1e6,
+                            relative_only=True)
+              return result
+          
+          
+          def gps_report(path, origin_ns, origin_utc_ms, paired):
+              deltas=[]; vertical=[]; valid=0;n=0
+              for r in rows(path):
+                  n+=1; valid+=r.get('gps_valid','').lower()=='true'
+                  raw=r.get('gps_minus_device_utc_ms','')
+                  if raw: deltas.append(float(raw))
+                  elif origin_ns is not None and origin_utc_ms is not None:
+                      deltas.append(int(r['utc_ms'])-(origin_utc_ms+(int(r['timestamp_ns'])-origin_ns)/1e6))
+                  v=r.get('vertical_accuracy_m','')
+                  if v:
+                      val=float(v)
+                      if math.isfinite(val) and val>=0: vertical.append(val)
+              return {'samples':n,'valid_samples':valid,'paired_device_clock':paired,
+                      'gps_minus_device_utc_mean_ms':statistics.mean(deltas) if deltas else None,
+                      'gps_minus_device_utc_stddev_ms':statistics.pstdev(deltas) if deltas else None,
+                      'vertical_accuracy_available':len(vertical),
+                      'vertical_accuracy_min_m':min(vertical) if vertical else None,
+                      'vertical_accuracy_max_m':max(vertical) if vertical else None}
+          
+          
+          def audit(directory, video=None, ffprobe=None):
+              directory=Path(directory)
+              report={'schema_version':1,'absolute_alignment_verified':False,'warnings':[]}
+              metadata=directory/'metadata.json'; validation=directory/'recording_validation.json'
+              m=json_file(metadata) if metadata.is_file() else {}
+              v=json_file(validation) if validation.is_file() else {}
+              start=m.get('session_start_elapsed_ns',v.get('start_elapsed_ns'))
+              utc=m.get('session_start_utc_ms',v.get('start_utc_ms'))
+              paired=('session_clock_pair_uncertainty_ns' in m) or (not m and bool(v.get('start_clock_pair_valid')))
+              report['clock_origin']={'elapsed_ns':start,'device_utc_ms':utc,'paired':paired,
+                                      'note':'Use elapsed ns for correlation. Device UTC is not certified GNSS UTC.'}
+              if not paired: report['warnings'].append('Legacy or absent clock pair: GPS UTC difference is diagnostic only.')
+              if v.get('start_clock_pair_valid') and v.get('stop_utc_ms') is not None:
+                  report['device_wall_minus_elapsed_change_ms']=(v['stop_utc_ms']-v['start_utc_ms'])-(v['end_elapsed_ns']-v['start_elapsed_ns'])/1e6
+              cam,info=camera_csv(directory/'frames.csv');report['camera']=info
+              if (directory/'locations.csv').is_file(): report['gps']=gps_report(directory/'locations.csv',start,utc,paired)
+              else: report['warnings'].append('locations.csv absent')
+              video=Path(video) if video else directory/'video.mp4'
+              ffprobe=ffprobe or shutil.which('ffprobe')
+              if video.is_file() and ffprobe:
+                  pts,missing=video_packets(video,ffprobe)
+                  report['encoded_packets']=intervals(pts)
+                  report['encoded_packets']['missing_pts']=missing
+                  report['comparison']=compare_relative(cam,pts,info,missing)
+              else:
+                  report['comparison']={'status':'NOT_CHECKED','absolute_alignment_verified':False}
+                  report['warnings'].append('MP4 absent or ffprobe unavailable; encoded samples not inspected.')
+              return report
+          
+          
+          def self_test():
+              import tempfile
+              with tempfile.TemporaryDirectory() as temp:
+                  d=Path(temp)
+                  (d/'frames.csv').write_text('frame_id,camera_timestamp_ns,estimated_elapsed_timestamp_ns,relative_seconds,clock_exact\n"0","1000000000","1000000000","0","true"\n"1","1033333000","1033333000","0.033333","true"\n',encoding='utf-8')
+                  (d/'metadata.json').write_text(json.dumps({'session_start_elapsed_ns':1000000000,'session_start_utc_ms':1000,'session_clock_pair_uncertainty_ns':1000100}))
+                  (d/'locations.csv').write_text('timestamp_ns,utc_ms,gps_valid,vertical_accuracy_m,gps_minus_device_utc_ms\n1000000000,1020,true,100,20\n')
+                  r=audit(d);assert r['camera']['count']==2 and r['camera']['missing_ids']==0
+                  assert r['gps']['gps_minus_device_utc_mean_ms']==20 and r['clock_origin']['paired']
+                  c,ci=camera_csv(d/'frames.csv');r=compare_relative(c,[0,33333000],ci,0)
+                  assert r['relative_comparison']=='CONSISTENT_WITH_10MS_TARGET' and not r['absolute_alignment_verified']
+                  assert compare_relative(c,[0],ci,0)['relative_comparison'].startswith('REFUSED')
+                  assert compare_relative(c,[0,60000000],ci,0)['relative_comparison']=='EXCEEDS_10MS_TARGET'
+                  assert compare_relative(c,[0,33333000],ci,1)['relative_comparison'].startswith('REFUSED')
+                  assert compare_relative(c,[0,33333000],dict(ci,camera_clock_realtime=False),0)['relative_comparison'].startswith('REFUSED')
+                  assert compare_relative(c,[0,33333000],dict(ci,missing_ids=1),0)['relative_comparison'].startswith('REFUSED')
+              print('RoadScan sync audit self-test: PASS')
+          
+          
+          def main():
+              p=argparse.ArgumentParser(description=__doc__)
+              p.add_argument('session',nargs='?',help='Extracted RoadScan session directory')
+              p.add_argument('--video',help='Optional MP4 path');p.add_argument('--ffprobe',help='Optional ffprobe executable path')
+              p.add_argument('--output',help='Write JSON report to a new file');p.add_argument('--self-test',action='store_true')
+              args=p.parse_args()
+              if args.self_test: self_test();return
+              if not args.session: p.error('session directory required')
+              try: report=audit(args.session,args.video,args.ffprobe)
+              except (OSError,ValueError,KeyError,subprocess.CalledProcessError) as exc: p.exit(2,f'Audit failed: {exc}\n')
+              text=json.dumps(report,indent=2,allow_nan=False)
+              if args.output:
+                  # Exclusive create: never overwrite the original dataset or previous report.
+                  with open(args.output,'x',encoding='utf-8') as f: f.write(text+'\n')
+              print(text)
+          
+          if __name__=='__main__': main()
+          ROADSCAN_BETA13_END
+          python3 -m py_compile mobile/android/roadscan-tools/roadscan-sync-audit.py
+          set -o pipefail
+          python3 mobile/android/roadscan-tools/roadscan-sync-audit.py --self-test | tee mobile/android/roadscan-tools/beta13-sync-test.txt
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -1810,13 +2205,13 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta12-APK
+          name: RoadScan-Beta13-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta12-Android-Source
+          name: RoadScan-Beta13-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -1824,13 +2219,15 @@ jobs:
             mobile/android/settings.gradle
             mobile/android/gradle.properties
             mobile/android/roadscan-tools/roadscan-overlay.py
+            mobile/android/roadscan-tools/roadscan-sync-audit.py
           if-no-files-found: error
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta12-Test-Results
+          name: RoadScan-Beta13-Test-Results
           path: |
             mobile/android/app/build/test-results/
             mobile/android/roadscan-tools/beta11-policy-test.txt
+            mobile/android/roadscan-tools/beta13-sync-test.txt
           if-no-files-found: ignore
