@@ -201,7 +201,7 @@ jobs:
           ('android.hardware.sensor.gyroscope" android:required="true"','android.hardware.sensor.gyroscope" android:required="false"'),
           ('android:allowBackup="true"','android:allowBackup="false"'),
           ('android:label="@string/app_name"','android:label="RoadScan Open"')])
-          edit(app/'build.gradle', [('compileSdkVersion 26','compileSdkVersion 28'),('targetSdkVersion 26','targetSdkVersion 28'),('versionName "0.1.5"','versionName "1.0-beta6"'),('versionCode 5','versionCode 15'),('android {','android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }')])
+          edit(app/'build.gradle', [('compileSdkVersion 26','compileSdkVersion 35'),('targetSdkVersion 26','targetSdkVersion 34'),('versionName "0.1.5"','versionName "1.0-beta7"'),('versionCode 5','versionCode 16'),('android {','android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n    }')])
           edit(j/'MainActivity.java', [
           ('private final File storageDir = new File(\n            Environment.getExternalStorageDirectory(),\n            "RoadScan-Open");','private File storageDir;'),
           ('recorder = new SensorAndVideoRecorder(this, storageDir);','''File external = getExternalFilesDir(null);
@@ -304,6 +304,37 @@ jobs:
           edit(j/'MainActivity.java', [
           ('private void requestStartRecording() {','private void requestStartRecording() {\n        if (exportBusy || exportSession != null) { Toast.makeText(this, "Export in progress / خروجی در حال ذخیره", Toast.LENGTH_SHORT).show(); return; }'),
           ])
+          # Modern Android build and explicit application boundaries.
+          edit(app/'build.gradle', [
+              ("buildToolsVersion '28.0.3'", "buildToolsVersion '34.0.0'"),
+              ('android {', 'android {\n    namespace "ru.pilotguru.recorder"'),
+          ])
+          manifest=app/'src/main/AndroidManifest.xml'
+          edit(manifest, [
+              ('<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />', '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />'),
+              ('android:name=".AboutActivity" android:screenOrientation', 'android:name=".AboutActivity" android:exported="false" android:screenOrientation'),
+              ('android:name=".ProbeActivity" android:screenOrientation', 'android:name=".ProbeActivity" android:exported="false" android:screenOrientation'),
+              ('android:name=".SettingsActivity" android:screenOrientation', 'android:name=".SettingsActivity" android:exported="false" android:screenOrientation'),
+          ])
+          # Namespace now belongs to Gradle; do not declare it in the source manifest.
+          m=manifest.read_text(encoding='utf-8')
+          m=m.replace('package="ru.pilotguru.recorder"','',1)
+          manifest.write_text(m,encoding='utf-8')
+          edit(j/'MainActivity.java', [
+              ('        Manifest.permission.ACCESS_FINE_LOCATION', '        Manifest.permission.ACCESS_COARSE_LOCATION,\n        Manifest.permission.ACCESS_FINE_LOCATION'),
+          ])
+          # Legacy support libraries remain in this migration; retain resource ID semantics.
+          project=root/'mobile/android'
+          build=project/'build.gradle'
+          s=build.read_text(encoding='utf-8')
+          s,n=re.subn(r"com\.android\.tools\.build:gradle:[^'\"]+", 'com.android.tools.build:gradle:8.7.3',s)
+          if n!=1: raise RuntimeError('Expected one Android Gradle plugin declaration')
+          build.write_text(s.replace('jcenter()', 'mavenCentral()'),encoding='utf-8')
+          props=project/'gradle.properties'
+          s=props.read_text(encoding='utf-8') if props.exists() else ''
+          flags={'android.nonFinalResIds':'false','android.nonTransitiveRClass':'false','android.useAndroidX':'false','android.enableJetifier':'false'}
+          s='\n'.join(line for line in s.splitlines() if line.split('=',1)[0].strip() not in flags)
+          props.write_text(s+'\n'+'\n'.join(k+'='+v for k,v in flags.items())+'\n',encoding='utf-8')
           print('RoadScan beta overlay applied successfully')
           ROADSCAN_END_FILE
           cat > "$RUNNER_TEMP/roadscan-beta/RoadScanRemote.java" <<'ROADSCAN_END_FILE'
@@ -630,16 +661,11 @@ jobs:
           set +o pipefail
           yes | "$SDKMANAGER" --licenses
           set -o pipefail
-          "$SDKMANAGER" --install "platforms;android-28" "build-tools;28.0.3"
-      - name: Setup Java 8
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '8'
+          "$SDKMANAGER" --install "platforms;android-35" "build-tools;34.0.0"
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '5.4.1'
+          gradle-version: '8.9'
       - name: Update repositories
         working-directory: mobile/android
         run: sed -i 's/jcenter()/mavenCentral()/g' build.gradle
@@ -649,13 +675,13 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta6-APK
+          name: RoadScan-Beta7-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta6-Android-Source
+          name: RoadScan-Beta7-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -668,6 +694,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta6-Test-Results
+          name: RoadScan-Beta7-Test-Results
           path: mobile/android/app/build/test-results/
           if-no-files-found: ignore
