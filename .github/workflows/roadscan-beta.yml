@@ -1150,6 +1150,433 @@ jobs:
           print('Beta 10 UI and GPS diagnostics applied')
           ROADSCAN_BETA10_END
           python3 "$RUNNER_TEMP/roadscan-beta/rs10_patch.py" mobile/android
+          cat > "$RUNNER_TEMP/roadscan-beta/SessionLibrary.java" <<'ROADSCAN_BETA11_END'
+          package ru.pilotguru.recorder;
+          
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.preference.PreferenceManager;
+          import android.provider.DocumentsContract;
+          import android.widget.MediaController;
+          import android.widget.Toast;
+          import android.widget.VideoView;
+          import java.io.*;
+          import java.util.*;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.atomic.AtomicInteger;
+          import org.json.JSONObject;
+          
+          /** Local sessions are canonical; optional SAF copies never delete the originals. */
+          final class SessionLibrary {
+              static final int CHOOSE_FOLDER = 311;
+              private static final String PREF = "roadscan_save_tree";
+              private static final String STATE = ".archive-status";
+              private static final ExecutorService IO = Executors.newSingleThreadExecutor();
+              private static final AtomicInteger JOBS = new AtomicInteger();
+              private static final Set<String> QUEUED = new HashSet<>();
+              static boolean busy() { return JOBS.get() > 0; }
+              private static String tree(Context c) { return PreferenceManager.getDefaultSharedPreferences(c).getString(PREF, ""); }
+              static String destination(Context c) {
+                  String t = tree(c);
+                  if (t.isEmpty()) return "App storage (automatic)";
+                  try { return DocumentsContract.getTreeDocumentId(Uri.parse(t)); }
+                  catch (RuntimeException e) { return "Selected folder"; }
+              }
+              static void choose(Activity a) {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+                  try { a.startActivityForResult(i, CHOOSE_FOLDER); }
+                  catch (RuntimeException e) { Toast.makeText(a, "Folder picker unavailable", Toast.LENGTH_LONG).show(); }
+              }
+              static void selected(Activity a, int result, Intent data) {
+                  if (result != Activity.RESULT_OK || data == null || data.getData() == null) return;
+                  Uri u = data.getData();
+                  try {
+                      int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                      if ((flags & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) == 0) throw new IOException("Folder is not writable");
+                      a.getContentResolver().takePersistableUriPermission(u, flags);
+                      PreferenceManager.getDefaultSharedPreferences(a).edit().putString(PREF, u.toString()).apply();
+                      Toast.makeText(a, "Automatic copy folder: " + destination(a), Toast.LENGTH_LONG).show();
+                  } catch (Exception e) { Toast.makeText(a, "Folder selection failed: " + e.getMessage(), Toast.LENGTH_LONG).show(); }
+              }
+              private static String read(File f) {
+                  if (!f.isFile()) return "";
+                  try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+                      StringBuilder b = new StringBuilder(); String line;
+                      while ((line = r.readLine()) != null && b.length() < 65536) b.append(line).append('\n');
+                      return b.toString().trim();
+                  } catch (IOException e) { return ""; }
+              }
+              private static void state(File dir, String text) {
+                  try (FileOutputStream out = new FileOutputStream(new File(dir, STATE))) {
+                      out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)); out.getFD().sync();
+                  } catch (IOException e) { android.util.Log.e("RoadScan", "Archive status write failed", e); }
+              }
+              static String archiveStatus(File dir) {
+                  String status = read(new File(dir, STATE));
+                  return status.isEmpty() ? "Local files retained" : status;
+              }
+              static void archive(Context context, File dir) {
+                  if (dir == null || !dir.isDirectory()) return;
+                  Context c = context.getApplicationContext();
+                  String target = tree(c);
+                  if (target.isEmpty()) { state(dir, "Local files retained; no external copy folder selected"); return; }
+                  String key = dir.getAbsolutePath();
+                  synchronized (QUEUED) { if (!QUEUED.add(key)) return; JOBS.incrementAndGet(); }
+                  state(dir, "COPY PENDING — original retained");
+                  IO.execute(() -> {
+                      String result;
+                      try {
+                          Uri tree = Uri.parse(target);
+                          Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+                          String name = "RoadScan-" + dir.getName() + "-" + UUID.randomUUID().toString().substring(0, 6);
+                          Uri folder = DocumentsContract.createDocument(c.getContentResolver(), parent, DocumentsContract.Document.MIME_TYPE_DIR, name);
+                          if (folder == null) throw new IOException("Cannot create destination folder");
+                          File[] files = dir.listFiles(f -> f.isFile() && !f.getName().startsWith("."));
+                          if (files == null || files.length == 0) throw new IOException("No session files");
+                          byte[] buffer = new byte[131072];
+                          for (File file : files) {
+                              String mime = file.getName().endsWith(".mp4") ? "video/mp4" : file.getName().endsWith(".json") ? "application/json" : "application/octet-stream";
+                              Uri output = DocumentsContract.createDocument(c.getContentResolver(), folder, mime, file.getName());
+                              if (output == null) throw new IOException("Cannot create " + file.getName());
+                              long copied = 0;
+                              try (InputStream in = new FileInputStream(file); OutputStream out = c.getContentResolver().openOutputStream(output, "w")) {
+                                  if (out == null) throw new IOException("Cannot open " + file.getName());
+                                  int n; while ((n = in.read(buffer)) != -1) { out.write(buffer, 0, n); copied += n; }
+                                  out.flush();
+                              }
+                              if (copied != file.length()) throw new IOException("Copy length changed: " + file.getName());
+                              try (android.database.Cursor q = c.getContentResolver().query(output, new String[]{DocumentsContract.Document.COLUMN_SIZE}, null, null, null)) {
+                                  if (q != null && q.moveToFirst() && !q.isNull(0) && q.getLong(0) != copied) throw new IOException("Destination size mismatch: " + file.getName());
+                              }
+                          }
+                          Uri marker = DocumentsContract.createDocument(c.getContentResolver(), folder, "text/plain", "COPY_COMPLETE.txt");
+                          if (marker == null) throw new IOException("Cannot write completion marker");
+                          try (OutputStream out = c.getContentResolver().openOutputStream(marker, "w")) {
+                              if (out == null) throw new IOException("Cannot open completion marker");
+                              out.write("All local files copied. See recording_validation.json for recording validity.\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                          }
+                          result = "COPY COMPLETE: " + name;
+                      } catch (Exception e) { result = "COPY FAILED: " + e.getMessage() + " — original retained; retry in Recordings"; }
+                      state(dir, result);
+                      synchronized (QUEUED) { QUEUED.remove(key); JOBS.decrementAndGet(); }
+                      final String message = result;
+                      new Handler(Looper.getMainLooper()).post(() -> Toast.makeText(c, message, Toast.LENGTH_LONG).show());
+                  });
+              }
+              private static JSONObject report(File dir) {
+                  try { return new JSONObject(read(new File(dir, "recording_validation.json"))); }
+                  catch (Exception e) { return new JSONObject(); }
+              }
+              private static String summary(File dir) {
+                  JSONObject r = report(dir); File video = new File(dir, "video.mp4");
+                  String validity = r.optBoolean("recording_saved", false) ? "FILES VALIDATED" : "INCOMPLETE / UNVERIFIED";
+                  return String.format(Locale.US, "%s\n%s | %.1f MB | %.1f s\n%s", dir.getName(), validity, video.length()/1048576.0, r.optLong("video_duration_ms",0)/1000.0, archiveStatus(dir));
+              }
+              static void show(Activity a, File root) {
+                  File[] dirs = root.listFiles(File::isDirectory);
+                  if (dirs == null) dirs = new File[0];
+                  Arrays.sort(dirs, (x,y) -> y.getName().compareTo(x.getName()));
+                  final File[] entries = dirs;
+                  String[] labels = new String[entries.length];
+                  for (int i=0;i<entries.length;i++) labels[i]=summary(entries[i]);
+                  AlertDialog.Builder b = new AlertDialog.Builder(a).setTitle("Recordings ("+entries.length+")").setNegativeButton("Close", null).setNeutralButton("Save folder", (d,w) -> storage(a,root));
+                  if (entries.length == 0) b.setMessage("No session directories found.\nLocal folder: " + root.getAbsolutePath());
+                  else b.setItems(labels, (d,i) -> details(a,root,entries[i]));
+                  b.show();
+              }
+              static void storage(Activity a, File root) {
+                  File base = root.exists() ? root : root.getParentFile();
+                  new AlertDialog.Builder(a).setTitle("Storage settings")
+                    .setMessage("Automatic local save:\n"+root.getAbsolutePath()+"\n\nAutomatic extra copy:\n"+destination(a)+"\n\nFree local space: "+String.format(Locale.US,"%.2f GB",base.getUsableSpace()/1e9)+"\nOriginals stay in app storage. Choose a Documents folder for accessible copies. Copies require additional space.")
+                    .setPositiveButton("Choose folder",(d,w)->choose(a)).setNeutralButton("Local only",(d,w)->PreferenceManager.getDefaultSharedPreferences(a).edit().remove(PREF).apply()).setNegativeButton("Close",null).show();
+              }
+              private static void details(Activity a, File root, File dir) {
+                  JSONObject r = report(dir); File video = new File(dir,"video.mp4");
+                  StringBuilder message = new StringBuilder(summary(dir)).append("\n\nLocal path:\n").append(dir.getAbsolutePath());
+                  message.append("\nGPS samples: ").append(r.optLong("gps_samples",0)).append(" | Sensor samples: ").append(r.optLong("sensor_samples",0));
+                  String err = r.optString("error_message", ""); if (!err.isEmpty()) message.append("\nError: ").append(err);
+                  File[] files=dir.listFiles(); if(files!=null) for(File f:files) if(f.isFile()&&!f.getName().startsWith(".")) message.append("\n").append(f.getName()).append(" — ").append(f.length()).append(" bytes");
+                  AlertDialog.Builder b=new AlertDialog.Builder(a).setTitle("Session details").setMessage(message.toString()).setNegativeButton("Back",(d,w)->show(a,root));
+                  if(video.isFile()&&video.length()>0) b.setPositiveButton("Play video",(d,w)->play(a,video));
+                  b.setNeutralButton("Export",(d,w)->new AlertDialog.Builder(a).setTitle("Export session")
+                    .setItems(new String[]{"ZIP file", "Copy / retry to chosen folder"}, (dialog,i)-> {
+                        if(i==0 && a instanceof MainActivity) ((MainActivity)a).exportSessionZip(dir);
+                        else if(i==1 && !tree(a).isEmpty()) archive(a,dir);
+                        else if(i==1) storage(a,root);
+                    }).setNegativeButton("Cancel",null).show());
+                  b.show();
+              }
+              private static void play(Activity a, File file) {
+                  VideoView view = new VideoView(a); MediaController controls = new MediaController(a);
+                  view.setMediaController(controls); controls.setAnchorView(view);
+                  android.widget.FrameLayout holder = new android.widget.FrameLayout(a);
+                  int h = Math.max(120, a.getResources().getDisplayMetrics().heightPixels * 55 / 100);
+                  holder.addView(view, new android.widget.FrameLayout.LayoutParams(-1,h,android.view.Gravity.CENTER));
+                  AlertDialog dialog = new AlertDialog.Builder(a).setTitle("Original video").setView(holder).setNegativeButton("Close",null).create();
+                  dialog.setOnDismissListener(d -> view.stopPlayback());
+                  view.setOnErrorListener((mp,what,extra)-> { Toast.makeText(a,"Video could not be played: "+what+"/"+extra,Toast.LENGTH_LONG).show(); return true; });
+                  dialog.show(); view.setOnPreparedListener(mp -> view.start()); view.setVideoPath(file.getAbsolutePath());
+              }
+          }
+          ROADSCAN_BETA11_END
+          cat > "$RUNNER_TEMP/roadscan-beta/activity_main.xml" <<'ROADSCAN_BETA11_END'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="vertical" android:background="#101820" android:keepScreenOn="true">
+              <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:text="ROADSCAN OPEN  |  Arka Taraz Consulting Engineers" android:textColor="#D9E6F2"
+                  android:textSize="15sp" android:textStyle="bold" android:padding="6dp" />
+              <LinearLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:orientation="horizontal">
+                  <FrameLayout android:layout_width="0dp" android:layout_weight="3" android:layout_height="match_parent">
+                      <TextureView android:id="@+id/video_preview_texture" android:layout_width="match_parent" android:layout_height="match_parent" />
+                      <ru.pilotguru.recorder.GridOverlayView android:id="@+id/video_preview_grid" android:layout_width="match_parent" android:layout_height="match_parent" />
+                  </FrameLayout>
+                  <ScrollView android:layout_width="0dp" android:layout_weight="2" android:layout_height="match_parent" android:background="#1D2B38">
+                      <LinearLayout android:orientation="vertical" android:padding="8dp" android:layout_width="match_parent" android:layout_height="wrap_content">
+                          <TextView android:id="@+id/textview_elm327" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#FFFFFF" android:textSize="13sp" android:text="INITIALIZING" />
+                          <TextView android:id="@+id/textview_coords" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#CEE3F1" android:textSize="12sp" />
+                          <TextView android:id="@+id/textview_gps_status" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#CEE3F1" android:textSize="12sp" />
+                          <TextView android:id="@+id/textview_imu" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#CEE3F1" android:textSize="12sp" />
+                          <TextView android:id="@+id/textview_fps" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#CEE3F1" android:textSize="12sp" />
+                          <TextView android:id="@+id/textview_camera" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#CEE3F1" android:textSize="12sp" />
+                          <TextView android:id="@+id/textview_battery" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#CEE3F1" android:textSize="12sp" />
+                      </LinearLayout>
+                  </ScrollView>
+              </LinearLayout>
+              <TextView android:id="@+id/roadscan_storage_label" android:layout_width="match_parent" android:layout_height="wrap_content" android:maxLines="2" android:padding="4dp" android:textColor="#D9E6F2" android:textSize="12sp" android:text="Save: App storage (automatic)" />
+              <LinearLayout android:layout_width="match_parent" android:layout_height="52dp" android:orientation="horizontal">
+                  <ImageButton android:id="@+id/btn_takepicture" android:layout_width="1dp" android:layout_height="1dp" android:visibility="gone" android:src="@mipmap/icon_rec" />
+                  <Button android:id="@+id/roadscan_start" android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent" android:text="START" android:textColor="#FFFFFF" android:background="#006E37" />
+                  <Button android:id="@+id/roadscan_stop" android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent" android:text="STOP" android:textColor="#FFFFFF" android:background="#444444" android:enabled="false" />
+                  <Button android:id="@+id/roadscan_recordings" android:layout_width="0dp" android:layout_weight="1.3" android:layout_height="match_parent" android:text="RECORDINGS" android:textSize="11sp" />
+                  <Button android:id="@+id/roadscan_storage" android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent" android:text="STORAGE" android:textSize="11sp" />
+                  <Button android:id="@+id/roadscan_mode" android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent" android:text="MANUAL" android:textSize="11sp" />
+                  <ImageButton android:id="@+id/btn_settings" android:layout_width="52dp" android:layout_height="match_parent" android:src="@mipmap/icon_settings" android:contentDescription="Settings; hold for remote controls" />
+              </LinearLayout>
+          </LinearLayout>
+          ROADSCAN_BETA11_END
+          cat > "$RUNNER_TEMP/roadscan-beta/CaptureStartPolicy.java" <<'ROADSCAN_BETA11_END'
+          package ru.pilotguru.recorder;
+          final class CaptureStartPolicy {
+              private CaptureStartPolicy() {}
+              static boolean ready(boolean camera, boolean storage, boolean smart, boolean gps, boolean sensors) {
+                  return camera && storage && (!smart || (gps && sensors));
+              }
+          }
+          ROADSCAN_BETA11_END
+          cat > "$RUNNER_TEMP/roadscan-beta/CaptureStartPolicyTest.java" <<'ROADSCAN_BETA11_END'
+          package ru.pilotguru.recorder;
+          public final class CaptureStartPolicyTest {
+              public static void main(String[] args) {
+                  int n = 0;
+                  for (int i=0;i<32;i++) {
+                      boolean camera=(i&1)!=0, storage=(i&2)!=0, smart=(i&4)!=0, gps=(i&8)!=0, sensors=(i&16)!=0;
+                      boolean expected;
+                      if (!camera || !storage) expected=false;
+                      else if (!smart) expected=true;
+                      else expected=gps && sensors;
+                      if (CaptureStartPolicy.ready(camera,storage,smart,gps,sensors)!=expected) throw new AssertionError("case "+i);
+                      n++;
+                  }
+                  System.out.println("CaptureStartPolicyTest passed ("+n+" combinations)");
+              }
+          }
+          ROADSCAN_BETA11_END
+          cat > "$RUNNER_TEMP/roadscan-beta/rs11_patch.py" <<'ROADSCAN_BETA11_END'
+          from pathlib import Path
+          import sys
+          app=Path(sys.argv[1])/'app'
+          j=app/'src/main/java/ru/pilotguru/recorder'
+          def edit(p,pairs):
+              s=p.read_text(encoding='utf-8')
+              for a,b in pairs:
+                  if s.count(a)!=1: raise RuntimeError(f'{p.name}: {s.count(a)} matches for {a[:100]!r}')
+                  s=s.replace(a,b,1)
+              p.write_text(s,encoding='utf-8')
+          (j/'SessionLibrary.java').write_bytes(Path(__file__).with_name('SessionLibrary.java').read_bytes())
+          edit(j/'RecordingReadiness.java',[
+          ('private boolean startRequested = false;', 'private boolean startRequested = false;\n    private boolean smartStart = false;\n    public synchronized void setSmartStart(boolean enabled) { smartStart = enabled; }'),
+          ('return isGpsReady()\n                && areSensorsReady()\n                && cameraReady\n                && isStorageReady();','return cameraReady && isStorageReady() && (!smartStart || (isGpsReady() && areSensorsReady()));'),
+          ('if (!isGpsReady()) {','if (smartStart && !isGpsReady()) {'),
+          ('if (!isSensorReady(type)) {\n\n                if (type', 'if (smartStart && !isSensorReady(type)) {\n\n                if (type'),
+          ])
+          edit(j/'RecordingHealthMonitor.java',[
+          ('} else if (!warnings.isEmpty()) {\n\n            state = State.WARNING;\n\n        } else if (lastFrameCount > 0\n                && lastSensorCount > 0\n                && videoGrowthObserved) {\n\n            state = State.RECORDING;', '} else if (hasCaptureEvidence()) {\n\n            state = warnings.isEmpty() ? State.RECORDING : State.WARNING;'),
+          ('    public synchronized boolean hasVideoGrowth() {','    public synchronized boolean hasCaptureEvidence() {\n        return lastFrameCount > 0 && videoGrowthObserved;\n    }\n\n    public synchronized boolean hasVideoGrowth() {'),
+          ])
+          edit(j/'MainActivity.java',[
+          ('private android.widget.Button startButton, stopButton;', '''private android.widget.Button startButton, stopButton;
+              private boolean smartStart() { return PreferenceManager.getDefaultSharedPreferences(this).getBoolean("roadscan_smart_start", false); }
+              private boolean operationsBusy() { return recorder.isRecording() || startingRecording || stoppingRecording || readiness.isStartRequested() || RoadScanBackgroundService.active || exportBusy || exportSession != null || SessionLibrary.busy(); }
+              private void captureModeOptions() {
+                  if (operationsBusy()) { Toast.makeText(this, "Stop or finish the current operation first", Toast.LENGTH_SHORT).show(); return; }
+                  new android.app.AlertDialog.Builder(this).setTitle("Recording start mode")
+                    .setSingleChoiceItems(new String[]{"Manual — GPS/sensors are quality warnings", "Smart — wait for good GPS and sensors"},smartStart()?1:0,(d,i)->{
+                      PreferenceManager.getDefaultSharedPreferences(this).edit().putBoolean("roadscan_smart_start",i==1).apply(); readiness.setSmartStart(i==1); d.dismiss(); updateSystemStatus();
+                    }).setNegativeButton("Close",null).show();
+              }'''),
+          ('if (!gpsEnabled()) { gpsPromptShown = false; offerGpsSettings(); return; }','if (!gpsEnabled() && smartStart()) { gpsPromptShown = false; offerGpsSettings(); return; }'),
+          ('if (hasAllPermissions()) mainHandler.post(() -> offerGpsSettings());','if (hasAllPermissions() && smartStart()) mainHandler.post(() -> offerGpsSettings());'),
+          ('Recording requires three fresh GPS fixes with accuracy of 10 m or better.','Smart mode requires three fresh GPS fixes with accuracy of 10 m or better. Manual mode can record without GPS.'),
+          ('boolean background = RoadScanBackgroundService.active;','boolean background = RoadScanBackgroundService.active;\n        TextView folderLabel = (TextView) findViewById(R.id.roadscan_storage_label);\n        if (folderLabel != null) folderLabel.setText("Save: " + SessionLibrary.destination(this) + (SessionLibrary.busy() ? " | COPYING" : "") + " | " + String.format(Locale.US,"%.1f GB free",storageDir.getParentFile().getUsableSpace()/1e9));\n        findViewById(R.id.roadscan_recordings).setEnabled(!operationsBusy());\n        findViewById(R.id.roadscan_storage).setEnabled(!operationsBusy());\n        findViewById(R.id.roadscan_mode).setEnabled(!operationsBusy());\n        ((android.widget.Button)findViewById(R.id.roadscan_mode)).setText(smartStart()?"SMART":"MANUAL");'),
+          ('!busy && !waiting && !exportBusy && exportSession == null','!busy && !waiting && !exportBusy && exportSession == null && !SessionLibrary.busy()'),
+          ('if (RoadScanBackgroundService.active) return;\n        if (exportBusy', 'if (RoadScanBackgroundService.active || SessionLibrary.busy()) return;\n        readiness.setSmartStart(smartStart());\n        if (exportBusy'),
+          ('"WAITING FOR VALID GPS AND SENSORS",\n                Color.YELLOW);','smartStart() ? "WAITING FOR VALID GPS AND SENSORS" : "WAITING FOR CAMERA / STORAGE",\n                Color.YELLOW);'),
+          ('"READY | GPS %.1f m",\n                            readiness.getGpsAccuracy()', '"READY (%s) | GPS %s", smartStart() ? "SMART" : "MANUAL", readiness.isGpsReady() ? String.format(Locale.US,"%.1f m",readiness.getGpsAccuracy()) : "not ready"'),
+          ('if (state ==\n                RecordingHealthMonitor.State.WARNING) {\n\n            displayStatus(\n                    monitor.getStatusMessage()\n                    + "\\n"\n                    + durationText(\n                            monitor.getDurationMs()),\n                    WARNING_COLOR);\n\n            return;\n        }\n\n        if (state ==\n                RecordingHealthMonitor.State.RECORDING) {','if (state == RecordingHealthMonitor.State.RECORDING || state == RecordingHealthMonitor.State.WARNING) {'),
+          ('Frames, sensor samples and file growth observed','Camera frames and file growth observed'),
+          ('displayStatus(\n                    healthText,\n                    Color.RED);','displayStatus(healthText + "\\nFrames: " + recorder.getSensorDataSaver().getFrameCount() + (state == RecordingHealthMonitor.State.WARNING ? "\\n" + monitor.getStatusMessage() : ""), state == RecordingHealthMonitor.State.WARNING ? WARNING_COLOR : Color.RED);'),
+          ('"VERIFYING RECORDING\\n"\n                + durationText(\n                        monitor.getDurationMs()),','"VERIFYING RECORDING\\n" + durationText(monitor.getDurationMs()) + " | " + recorder.getVideoSizeBytes() + " bytes | frames " + recorder.getSensorDataSaver().getFrameCount() + "\\n" + monitor.getWarnings(),'),
+          ('"RECORDING SAVED",\n                        Color.GREEN);','"RECORDING SAVED — local files retained\\n" + SessionLibrary.archiveStatus(recorder.getRecordingDirectory()),\n                        Color.GREEN);'),
+          ('        setContentView(R.layout.activity_main);','''        setContentView(R.layout.activity_main);
+                  readiness.setSmartStart(smartStart());
+                  findViewById(R.id.roadscan_recordings).setOnClickListener(v -> { if (!operationsBusy()) SessionLibrary.show(this,storageDir); });
+                  findViewById(R.id.roadscan_storage).setOnClickListener(v -> { if (!operationsBusy()) SessionLibrary.storage(this,storageDir); });
+                  findViewById(R.id.roadscan_mode).setOnClickListener(v -> captureModeOptions());'''),
+          ('super.onActivityResult(request, result, data);','super.onActivityResult(request, result, data);\n        if (request == SessionLibrary.CHOOSE_FOLDER) { SessionLibrary.selected(this,result,data); return; }'),
+          ('if (RoadScanBackgroundService.active || !activityActive || recorder.isRecording()', 'if (SessionLibrary.busy() || RoadScanBackgroundService.active || !activityActive || recorder.isRecording()'),
+          ('        readiness.reset();\n        lastRawGps = null;', '        readiness.reset();\n        readiness.setSmartStart(smartStart());\n        lastRawGps = null;'),
+          ('"CAMERA, LOCATION AND STORAGE PERMISSIONS REQUIRED"','"CAMERA AND LOCATION PERMISSIONS REQUIRED"'),
+          ])
+          edit(j/'RoadScanBackgroundService.java',[
+          ('readiness.requestStart();','readiness.setSmartStart(android.preference.PreferenceManager.getDefaultSharedPreferences(this).getBoolean("roadscan_smart_start", false));\n            readiness.requestStart();'),
+          ('if (!confirmed && h.getState() == RecordingHealthMonitor.State.RECORDING)', 'if (!confirmed && h.hasCaptureEvidence())'),
+          ])
+          edit(j/'SensorAndVideoRecorder.java',[
+          ('healthMonitor.finish(\n                lastRecordingSaved);','healthMonitor.finish(\n                lastRecordingSaved);\n        SessionLibrary.archive(context, recordingDir);'),
+          ])
+          # Add independent controls and place diagnostics beside the preview, not over the recorded image.
+          layout=app/'src/main/res/layout/activity_main.xml'
+          layout.write_bytes(Path(__file__).with_name('activity_main.xml').read_bytes())
+          edit(app/'build.gradle',[('versionName "1.0-beta10"','versionName "1.0-beta11"'),('versionCode 19','versionCode 20')])
+          print('Beta 11 storage, library and manual/smart start overlay applied')
+          # Manual foreground capture needs the camera permission, not a location permission.
+          # A location-typed foreground service still requires precise permission in this build.
+          edit(j/'MainActivity.java',[
+          ('if (!hasAllPermissions()) { Toast.makeText(this, "Camera and precise location permissions required", Toast.LENGTH_LONG).show(); return; }','if (!hasAllPermissions() || !hasPreciseLocation()) { requestPermissions(necessaryPermissions, REQUEST_ALL_PERMISSIONS); Toast.makeText(this, "Camera and precise location permissions required for background mode; retry after granting", Toast.LENGTH_LONG).show(); return; }'),
+          ('if (!gpsEnabled() && smartStart()) { gpsPromptShown = false; offerGpsSettings(); return; }','if (smartStart() && !hasPreciseLocation()) { requestPermissions(necessaryPermissions, REQUEST_ALL_PERMISSIONS); return; }\n            if (!gpsEnabled() && smartStart()) { gpsPromptShown = false; offerGpsSettings(); return; }'),
+          ('''    private boolean hasAllPermissions() {
+          
+                  for (String permission :
+                          necessaryPermissions) {
+          
+                      if (ContextCompat.checkSelfPermission(
+                              this,
+                              permission)
+                              != PackageManager.PERMISSION_GRANTED) {
+          
+                          return false;
+                      }
+                  }
+          
+                  return true;
+              }''','''    private boolean hasAllPermissions() {
+                  return checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+              }
+          
+              private boolean hasPreciseLocation() {
+                  return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+              }
+          
+              private void requestGpsAccess() {
+                  if (operationsBusy()) { Toast.makeText(this, "Stop recording before changing GPS permissions", Toast.LENGTH_SHORT).show(); return; }
+                  if (!hasPreciseLocation()) { requestPermissions(necessaryPermissions, REQUEST_ALL_PERMISSIONS); return; }
+                  if (!gpsEnabled()) { gpsPromptShown = false; offerGpsSettings(); }
+                  else Toast.makeText(this, "GPS is enabled. Wait for a satellite fix in an open area.", Toast.LENGTH_SHORT).show();
+              }'''),
+          ('''        if (!missingPermissions.isEmpty()) {
+          
+                      ActivityCompat.requestPermissions(
+                              this,
+                              missingPermissions.toArray(
+                                      new String[0]),
+                              REQUEST_ALL_PERMISSIONS);
+          
+                  } else {''','''        if (!missingPermissions.isEmpty() && (!hasAllPermissions() || !PreferenceManager.getDefaultSharedPreferences(this).getBoolean("roadscan_requested_location", false))) {
+                      PreferenceManager.getDefaultSharedPreferences(this).edit().putBoolean("roadscan_requested_location",true).apply();
+                      ActivityCompat.requestPermissions(this, necessaryPermissions, REQUEST_ALL_PERMISSIONS);
+                  } else {'''),
+          ('''        persistentError = "";
+          
+                  maybeConnectSensors();
+          
+                  maybeConnectCamera();
+              }
+          
+              private boolean hasAllPermissions()''','''        persistentError = "";
+                  if (sensorsConnected && !recorder.isRecording() && !RoadScanBackgroundService.active) disconnectSensors();
+                  maybeConnectSensors();
+                  maybeConnectCamera();
+              }
+          
+              private boolean hasAllPermissions()'''),
+          ('if (locationManager != null) {\n\n            try {\n\n                locationManager.requestLocationUpdates(', 'if (locationManager != null && hasPreciseLocation()) {\n\n            try {\n\n                locationManager.requestLocationUpdates('),
+          ('"CAMERA AND LOCATION PERMISSIONS REQUIRED"','"CAMERA PERMISSION REQUIRED"'),
+          ('"GPS OFF — enable Location"','"GPS OFF — tap here to enable"'),
+          ('"GPS: precise permission required"','"GPS: tap here to grant precise permission"'),
+          ('textViewCoords =\n                (TextView) findViewById(\n                        R.id.textview_coords);','textViewCoords =\n                (TextView) findViewById(\n                        R.id.textview_coords);\n        textViewCoords.setOnClickListener(v -> requestGpsAccess());'),
+          ('readiness.setSmartStart(smartStart());\n        if (exportBusy','readiness.setSmartStart(smartStart());\n        if (smartStart() && !hasPreciseLocation()) { displayStatus("SMART: precise location permission required",WARNING_COLOR); return; }\n        if (exportBusy'),
+          ])
+          # Retain a validation report even for sessions that failed during startup.
+          edit(j/'SensorAndVideoRecorder.java',[
+          ('recordingStartNanos = 0;\n        recordingEndNanos = 0;', 'recordingDir = null;\n        videoFile = null;\n        recordingStartNanos = 0;\n        recordingEndNanos = 0;'),
+          ('healthMonitor.finish(false);','''healthMonitor.finish(false);
+                  if (recordingDir != null && recordingDir.isDirectory()) {
+                      recordingEndNanos = SystemClock.elapsedRealtimeNanos();
+                      finalVideoBytes = videoFile == null ? 0 : videoFile.length();
+                      try { writeRecordingReport(); } catch (Exception e) { Log.e(TAG,"Failed start report could not be written",e); }
+                      SessionLibrary.archive(parentActivity, recordingDir);
+                  }'''),
+          ('''        try {
+          
+                      writeRecordingReport();
+          
+                  } catch (IOException |''','''        if (!lastRecordingSaved && lastError.isEmpty()) {
+                      lastError = sensorRecorder.hasWriteError() ? "Sensor/data write error" : mediaRecorderError ? "MediaRecorder error" : "Recording finalization failed";
+                  }
+                  try {
+          
+                      writeRecordingReport();
+          
+                  } catch (IOException |'''),
+          ])
+          # Pure Java policy is shared with a JVM test. Android instrumentation still required.
+          (j/'CaptureStartPolicy.java').write_bytes(Path(__file__).with_name('CaptureStartPolicy.java').read_bytes())
+          edit(j/'RecordingReadiness.java',[
+          ('return cameraReady && isStorageReady() && (!smartStart || (isGpsReady() && areSensorsReady()));','return CaptureStartPolicy.ready(cameraReady, isStorageReady(), smartStart, isGpsReady(), areSensorsReady());'),
+          ])
+          edit(j/'MainActivity.java',[
+          ('        exportSession = latest;\n        Intent intent', '''        exportSessionZip(latest);
+              }
+          
+              void exportSessionZip(File latest) {
+                  if (operationsBusy() || latest == null || !latest.isDirectory()) { Toast.makeText(this,"Finish the current operation first",Toast.LENGTH_SHORT).show(); return; }
+                  exportSession = latest;
+                  Intent intent'''),
+          ('if (!file.isFile()) continue;\n                        zip.setLevel','if (!file.isFile() || file.getName().startsWith(".")) continue;\n                        zip.setLevel'),
+          ('''if (which == 5) { new android.app.AlertDialog.Builder(MainActivity.this).setTitle("Storage / محل ذخیره").setMessage(storageDir.getAbsolutePath()).setPositiveButton("OK", null).show(); return; }''','''if (which == 5) { if (!operationsBusy()) SessionLibrary.storage(MainActivity.this, storageDir); return; }'''),
+          ])
+          edit(j/'RoadScanBackgroundService.java',[
+          ('if (sensor == null) { if (type == Sensor.TYPE_ACCELEROMETER) throw new IllegalStateException("Accelerometer unavailable"); continue; }','if (sensor == null) continue;'),
+          ('if (!sensors.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME, worker)) throw new IllegalStateException("Required sensor unavailable: " + type);','sensors.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME, worker);'),
+          ('''            locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, this, worker.getLooper());
+                      locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, recorder.getSensorDataSaver(), worker.getLooper());
+                      locations.registerGnssStatusCallback(recorder.getSensorDataSaver().gpsStatusSaver, worker);''','''            try {
+                          locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, this, worker.getLooper());
+                          locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0L, 0f, recorder.getSensorDataSaver(), worker.getLooper());
+                          locations.registerGnssStatusCallback(recorder.getSensorDataSaver().gpsStatusSaver, worker);
+                      } catch (RuntimeException e) { readiness.resetGps(); android.util.Log.w("RoadScan", "GPS unavailable; manual capture can continue", e); }'''),
+          ])
+          ROADSCAN_BETA11_END
+          python3 "$RUNNER_TEMP/roadscan-beta/rs11_patch.py" mobile/android
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -1165,6 +1592,8 @@ jobs:
           java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.StartupPolicyTest
           javac -encoding UTF-8 -source 8 -target 8 -d "$RUNNER_TEMP/roadscan-test" "$RUNNER_TEMP/roadscan-beta/RoadScanLanguage.java" "$RUNNER_TEMP/roadscan-beta/RoadScanLanguageTest.java"
           java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.RoadScanLanguageTest
+          javac -source 8 -target 8 -d "$RUNNER_TEMP/roadscan-test" "$RUNNER_TEMP/roadscan-beta/CaptureStartPolicy.java" "$RUNNER_TEMP/roadscan-beta/CaptureStartPolicyTest.java"
+          java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.CaptureStartPolicyTest | tee mobile/android/roadscan-tools/beta11-policy-test.txt
       - name: Install Android SDK directly
         shell: bash
         run: |
@@ -1186,13 +1615,13 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta10-APK
+          name: RoadScan-Beta11-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta10-Android-Source
+          name: RoadScan-Beta11-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -1205,6 +1634,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta10-Test-Results
-          path: mobile/android/app/build/test-results/
+          name: RoadScan-Beta11-Test-Results
+          path: |
+            mobile/android/app/build/test-results/
+            mobile/android/roadscan-tools/beta11-policy-test.txt
           if-no-files-found: ignore
