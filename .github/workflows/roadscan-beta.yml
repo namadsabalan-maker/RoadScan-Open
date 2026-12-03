@@ -1060,7 +1060,7 @@ jobs:
               }
               public void onSensorChanged(SensorEvent e) { readiness.onSensorEvent(e); }
               public void onAccuracyChanged(Sensor s, int a) {}
-              public void onLocationChanged(Location l) { if (l == null || l.isFromMockProvider()) readiness.resetGps(); else readiness.onLocation(l); }
+              public void onLocationChanged(Location l) { lastRawGps = l == null ? null : new Location(l); if (l == null || l.isFromMockProvider()) readiness.resetGps(); else readiness.onLocation(l); }
               public void onProviderDisabled(String p) { readiness.resetGps(); }
               public void onProviderEnabled(String p) { readiness.resetGps(); }
               public void onStatusChanged(String p, int s, Bundle b) {}
@@ -1112,7 +1112,7 @@ jobs:
                       else if (lastRawGps == null) diagnostic = "GPS: searching for satellite fix";
                       else {
                           double age = (SystemClock.elapsedRealtimeNanos() - lastRawGps.getElapsedRealtimeNanos()) / 1e9;
-                          diagnostic = String.format(Locale.US, "GPS: accuracy %s | age %.1f s | %s", lastRawGps.hasAccuracy() ? String.format(Locale.US,"%.1f m",lastRawGps.getAccuracy()) : "unknown", age, readiness.isGpsReady() ? "READY" : "need 3 fresh fixes <=10 m");
+                          diagnostic = String.format(Locale.US, "GPS: accuracy %s | age %.1f s | %s", lastRawGps.hasAccuracy() ? String.format(Locale.US,"%.1f m",lastRawGps.getAccuracy()) : "unknown", age, GpsQuality.label(gpsQuality(), lastRawGps));
                           if (lastRawGps.isFromMockProvider()) diagnostic = "GPS: mock location rejected";
                       }
                       textViewCoords.setText(diagnostic);
@@ -1430,7 +1430,7 @@ jobs:
           ('!busy && !waiting && !exportBusy && exportSession == null','!busy && !waiting && !exportBusy && exportSession == null && !SessionLibrary.busy()'),
           ('if (RoadScanBackgroundService.active) return;\n        if (exportBusy', 'if (RoadScanBackgroundService.active || SessionLibrary.busy()) return;\n        readiness.setSmartStart(smartStart());\n        if (exportBusy'),
           ('"WAITING FOR VALID GPS AND SENSORS",\n                Color.YELLOW);','smartStart() ? "WAITING FOR VALID GPS AND SENSORS" : "WAITING FOR CAMERA / STORAGE",\n                Color.YELLOW);'),
-          ('"READY | GPS %.1f m",\n                            readiness.getGpsAccuracy()', '"READY (%s) | GPS %s", smartStart() ? "SMART" : "MANUAL", readiness.isGpsReady() ? String.format(Locale.US,"%.1f m",readiness.getGpsAccuracy()) : "not ready"'),
+          ('"READY | GPS %.1f m",\n                            readiness.getGpsAccuracy()', '"READY (%s) | GPS %s", smartStart() ? "SMART" : "MANUAL", gpsLabel()'),
           ('if (state ==\n                RecordingHealthMonitor.State.WARNING) {\n\n            displayStatus(\n                    monitor.getStatusMessage()\n                    + "\\n"\n                    + durationText(\n                            monitor.getDurationMs()),\n                    WARNING_COLOR);\n\n            return;\n        }\n\n        if (state ==\n                RecordingHealthMonitor.State.RECORDING) {','if (state == RecordingHealthMonitor.State.RECORDING || state == RecordingHealthMonitor.State.WARNING) {'),
           ('Frames, sensor samples and file growth observed','Camera frames and file growth observed'),
           ('displayStatus(\n                    healthText,\n                    Color.RED);','displayStatus(healthText + "\\nFrames: " + recorder.getSensorDataSaver().getFrameCount() + (state == RecordingHealthMonitor.State.WARNING ? "\\n" + monitor.getStatusMessage() : ""), state == RecordingHealthMonitor.State.WARNING ? WARNING_COLOR : Color.RED);'),
@@ -1606,22 +1606,24 @@ jobs:
                   }
                   setContentView(R.layout.activity_main);''')
           edit(p,'    private void updateCaptureButtons() {','''    private int gpsAlertState = -1;
+              private int gpsQuality() { return GpsQuality.state(gpsEnabled(), hasPreciseLocation(), lastRawGps); }
+              private String gpsLabel() { return GpsQuality.label(gpsQuality(), lastRawGps); }
               private void updateCaptureButtons() {''')
           edit(p,'        boolean background = RoadScanBackgroundService.active;','''        boolean background = RoadScanBackgroundService.active;
                   TextView timer = findViewById(R.id.roadscan_timer);
                   if (background) timer.setText(RoadScanBackgroundService.timerText);
                   else if (recorder.isRecording()) {
                       RecordingHealthMonitor h = recorder.getHealthMonitor();
-                      boolean good = readiness.isGpsReady();
-                      timer.setText("REC  " + durationText(h.getDurationMs()) + "  |  GPS " + (good ? "READY" : "NOT READY") + "  |  " + String.format(Locale.US,"%.1f MB",h.getVideoBytes()/1048576.0));
+                      int next = gpsQuality();
+                      boolean good = next == GpsQuality.GOOD;
+                      timer.setText("REC  " + durationText(h.getDurationMs()) + "  |  " + gpsLabel() + "  |  " + String.format(Locale.US,"%.1f MB",h.getVideoBytes()/1048576.0));
                       timer.setTextColor(good ? Color.WHITE : WARNING_COLOR);
-                      int next = good ? 1 : 0;
                       if (recordingConfirmed && gpsAlertState != next) {
-                          recorder.getSensorDataSaver().recordEvent(good ? "GPS_READY" : "GPS_NOT_READY", "GPS quality transition");
-                          if (!good) playWarningTone(); else if (gpsAlertState == 0) playStartTone();
+                          recorder.getSensorDataSaver().recordEvent("GPS_QUALITY", gpsLabel());
+                          if (!good) playWarningTone(); else if (gpsAlertState >= 0) playStartTone();
                           gpsAlertState = next;
                       }
-                  } else { gpsAlertState = -1; timer.setText("READY TO SURVEY  |  GPS " + (readiness.isGpsReady() ? "READY" : "NOT READY")); timer.setTextColor(Color.WHITE); }
+                  } else { gpsAlertState = -1; timer.setText("READY TO SURVEY  |  " + gpsLabel()); timer.setTextColor(Color.WHITE); }
                   if (background) timer.setTextColor(Color.WHITE);''')
           edit(p,'    void exportSessionZip(File latest) {','''    private boolean exportDataOnly;
               void exportSessionZip(File latest) { exportSessionZip(latest, false); }
@@ -1656,14 +1658,16 @@ jobs:
           p=j/'RoadScanBackgroundService.java'
           edit(p,'    static volatile String status = "IDLE";','''    static volatile String status = "IDLE";
               static volatile String timerText = "BACKGROUND";
-              private int gpsAlertState = -1;''')
+                            private int gpsAlertState = -1;
+              private volatile Location lastRawGps;''')
           edit(p,'                    publish(h.getState().name(), h.getStatusMessage() + " | " + h.getDurationMs()/1000 + " s");','''                    long sec = h.getDurationMs()/1000;
-                              boolean good = readiness.isGpsReady();
-                              timerText = String.format(java.util.Locale.US,"REC %02d:%02d:%02d | GPS %s | %.1f MB",sec/3600,(sec/60)%60,sec%60,good?"READY":"NOT READY",h.getVideoBytes()/1048576.0);
-                              int next = good ? 1 : 0;
+                              int next = GpsQuality.state(locations != null && locations.isProviderEnabled(LocationManager.GPS_PROVIDER), checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED, lastRawGps);
+                              boolean good = next == GpsQuality.GOOD;
+                              String label = GpsQuality.label(next,lastRawGps);
+                              timerText = String.format(java.util.Locale.US,"REC %02d:%02d:%02d | %s | %.1f MB",sec/3600,(sec/60)%60,sec%60,label,h.getVideoBytes()/1048576.0);
                               if (confirmed && next != gpsAlertState) {
-                                  recorder.getSensorDataSaver().recordEvent(good?"GPS_READY":"GPS_NOT_READY","GPS quality transition");
-                                  if (tone != null && (!good || gpsAlertState == 0)) tone.startTone(good?ToneGenerator.TONE_PROP_ACK:ToneGenerator.TONE_PROP_NACK,500);
+                                  recorder.getSensorDataSaver().recordEvent("GPS_QUALITY",label);
+                                  if (tone != null && (!good || gpsAlertState >= 0)) tone.startTone(good?ToneGenerator.TONE_PROP_ACK:ToneGenerator.TONE_PROP_NACK,500);
                                   gpsAlertState = next;
                               }
                               publish(h.getState().name(), timerText + " | " + h.getStatusMessage());''')
@@ -2623,6 +2627,53 @@ jobs:
           print('Beta 16 automatic storage and independent public file verification applied')
           ROADSCAN_BETA16_END
           python3 "$RUNNER_TEMP/roadscan-beta/rs16_patch.py" mobile/android
+          cat > "$RUNNER_TEMP/roadscan-beta/GpsQuality.java" <<'ROADSCAN_BETA17_END'
+          package ru.pilotguru.recorder;
+          import android.location.Location;
+          import android.os.SystemClock;
+          import java.util.Locale;
+          final class GpsQuality {
+              static final int OFF=0, PERMISSION=1, SEARCH=2, STALE=3, MOCK=4, UNKNOWN=5, WEAK=6, GOOD=7;
+              static int classify(boolean enabled,boolean permission,boolean fix,boolean mock,long ageNs,boolean hasAccuracy,float accuracy) {
+                  if(!permission)return PERMISSION;
+                  if(!enabled)return OFF;
+                  if(!fix)return SEARCH;
+                  if(mock)return MOCK;
+                  if(ageNs<0 || ageNs>3000000000L)return STALE;
+                  if(!hasAccuracy || !Float.isFinite(accuracy) || accuracy<0)return UNKNOWN;
+                  return accuracy<=10f?GOOD:WEAK;
+              }
+              static int state(boolean enabled,boolean permission,Location l) {
+                  return classify(enabled,permission,l!=null,l!=null&&l.isFromMockProvider(),l==null?0:SystemClock.elapsedRealtimeNanos()-l.getElapsedRealtimeNanos(),l!=null&&l.hasAccuracy(),l==null?0:l.getAccuracy());
+              }
+              static String label(int state,Location l) {
+                  switch(state){
+                      case OFF:return "GPS OFF";
+                      case PERMISSION:return "GPS PERMISSION REQUIRED";
+                      case SEARCH:return "SEARCHING GPS";
+                      case STALE:return "GPS FIX STALE";
+                      case MOCK:return "GPS MOCK FIX";
+                      case UNKNOWN:return "GPS FIX / ACCURACY UNKNOWN";
+                      default:return String.format(Locale.US,"GPS %s %.1f m",state==GOOD?"GOOD":"LOW ACCURACY",l.getAccuracy());
+                  }
+              }
+          }
+          ROADSCAN_BETA17_END
+          cat > "$RUNNER_TEMP/roadscan-beta/rs17_patch.py" <<'ROADSCAN_BETA17_END'
+          from pathlib import Path
+          import sys
+          app=Path(sys.argv[1])/'app'; j=app/'src/main/java/ru/pilotguru/recorder'
+          def edit(p,old,new):
+              s=p.read_text(); assert s.count(old)==1,(p.name,old[:100],s.count(old)); p.write_text(s.replace(old,new,1))
+          (j/'GpsQuality.java').write_bytes(Path(__file__).with_name('GpsQuality.java').read_bytes())
+          p=app/'build.gradle';edit(p,'versionCode 25','versionCode 26');edit(p,'versionName "1.0-beta16"','versionName "1.0-beta17"')
+          p=app/'src/main/res/layout/activity_main.xml';edit(p,'android:text="ROADSCAN OPEN  |  Arka Taraz Consulting Engineers"','android:id="@+id/roadscan_version" android:text="ROADSCAN OPEN  |  Arka Taraz Consulting Engineers"')
+          p=j/'MainActivity.java';edit(p,'setContentView(R.layout.activity_main);','setContentView(R.layout.activity_main);\n        ((TextView)findViewById(R.id.roadscan_version)).setText("RoadScan Open " + BuildConfig.VERSION_NAME + " | Arka Taraz Consulting Engineers");')
+          p=j/'RecordingHealthMonitor.java';edit(p,'GPS_INVALID_OR_LOST','GPS_QUALITY_BELOW_TARGET_OR_NO_FRESH_FIX')
+          # Do not alter capture, clock origin or storage. GPS samples already written regardless of valid flag.
+          print('Beta 17: GPS quality states and installed version identity')
+          ROADSCAN_BETA17_END
+          python3 "$RUNNER_TEMP/roadscan-beta/rs17_patch.py" mobile/android
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -2663,16 +2714,25 @@ jobs:
       - name: Build and unit tests
         working-directory: mobile/android
         run: gradle assembleDebug testDebugUnitTest --stacktrace
+      - name: Verify APK identity and name output
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=$(find mobile/android/app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -print -quit)
+          test -n "$apk"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" > "$RUNNER_TEMP/roadscan-apk-badging.txt"
+          grep -F "versionCode='26' versionName='1.0-beta17'" "$RUNNER_TEMP/roadscan-apk-badging.txt"
+          mv "$apk" "$(dirname "$apk")/RoadScan-Beta17-build26.apk"
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta16-APK
+          name: RoadScan-Beta17-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta16-Android-Source
+          name: RoadScan-Beta17-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -2686,7 +2746,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta16-Test-Results
+          name: RoadScan-Beta17-Test-Results
           path: |
             mobile/android/app/build/test-results/
             mobile/android/roadscan-tools/beta11-policy-test.txt
