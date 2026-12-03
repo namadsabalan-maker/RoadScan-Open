@@ -2402,6 +2402,97 @@ jobs:
           python3 "$RUNNER_TEMP/roadscan-beta/rs14_patch.py" mobile/android
           python3 -m py_compile mobile/android/roadscan-tools/roadscan-sync-audit.py
           python3 mobile/android/roadscan-tools/roadscan-sync-audit.py --self-test
+          cat > "$RUNNER_TEMP/roadscan-beta/rs15_patch.py" <<'ROADSCAN_BETA15_END'
+          from pathlib import Path
+          import sys
+          app=Path(sys.argv[1])/'app'; j=app/'src/main/java/ru/pilotguru/recorder'
+          def edit(p,old,new):
+              s=p.read_text(); assert s.count(old)==1,(p.name,old[:100],s.count(old)); p.write_text(s.replace(old,new,1))
+          p=app/'build.gradle'
+          edit(p,'versionCode 23','versionCode 24');edit(p,'versionName "1.0-beta14"','versionName "1.0-beta15"')
+          p=j/'SessionLibrary.java'
+          edit(p,'private static final String STATE = ".archive-status";','''private static final String STATE = ".archive-status";
+              private static final String LOCAL_ONLY = "roadscan_local_only";
+              private static boolean automaticPublic(Context c) {
+                  return android.os.Build.VERSION.SDK_INT >= 29 && !PreferenceManager.getDefaultSharedPreferences(c).getBoolean(LOCAL_ONLY,false);
+              }
+              private static String publicPath(File dir) { return "Download/RoadScan/" + dir.getName() + "/"; }
+              private static void publishPublic(Context c, File dir) throws IOException {
+                  android.content.ContentResolver resolver = c.getContentResolver();
+                  Uri collection = android.provider.MediaStore.Downloads.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                  String path = publicPath(dir);
+                  File[] files = dir.listFiles(f -> f.isFile() && !f.getName().startsWith("."));
+                  if (files == null || files.length == 0) throw new IOException("No session files");
+                  long total = 0;
+                  for (File f : files) total += f.length();
+                  long free = dir.getUsableSpace();
+                  if (free > 0 && free < total + 64L*1024*1024) throw new IOException("Not enough space for public copy; original retained");
+                  byte[] buffer = new byte[131072];
+                  for (File file : files) {
+                      // Use a stable path and skip a previously completed copy of the same size.
+                      boolean present = false;
+                      try (android.database.Cursor q = resolver.query(collection,new String[]{"_size","is_pending"},"relative_path=? AND _display_name=? AND owner_package_name=?",new String[]{path,file.getName(),c.getPackageName()},null)) {
+                          if (q != null) while(q.moveToNext()) if(q.getLong(0)==file.length() && q.getInt(1)==0) present=true;
+                      }
+                      if (present) continue;
+                      android.content.ContentValues v = new android.content.ContentValues();
+                      v.put("_display_name",file.getName()); v.put("relative_path",path);
+                      v.put("mime_type",file.getName().endsWith(".mp4")?"video/mp4":file.getName().endsWith(".csv")?"text/csv":file.getName().endsWith(".json")?"application/json":"application/octet-stream");
+                      v.put("is_pending",1);
+                      Uri outUri = resolver.insert(collection,v);
+                      if(outUri==null) throw new IOException("Cannot create "+file.getName());
+                      boolean complete=false;
+                      try {
+                          long copied=0;
+                          try(InputStream in=new FileInputStream(file); OutputStream out=resolver.openOutputStream(outUri,"w")) {
+                              if(out==null) throw new IOException("Cannot open "+file.getName());
+                              int n; while((n=in.read(buffer))!=-1){out.write(buffer,0,n);copied+=n;} out.flush();
+                          }
+                          if(copied!=file.length()) throw new IOException("Copy length mismatch: "+file.getName());
+                          try(android.database.Cursor q=resolver.query(outUri,new String[]{"_size"},null,null,null)) {
+                              if(q==null || !q.moveToFirst() || q.isNull(0) || q.getLong(0)!=copied) throw new IOException("Destination size not verified: "+file.getName());
+                          }
+                          android.content.ContentValues done=new android.content.ContentValues();done.put("is_pending",0);
+                          if(resolver.update(outUri,done,null,null)!=1) throw new IOException("Cannot publish "+file.getName());
+                          complete=true;
+                      } finally { if(!complete) try{resolver.delete(outUri,null,null);}catch(RuntimeException ignored){} }
+                  }
+              }''')
+          edit(p,'if (t.isEmpty()) return "App storage (automatic)";','if (t.isEmpty()) return automaticPublic(c) ? "Download/RoadScan (automatic copy)" : "App storage (automatic)";')
+          edit(p,'putString(PREF, u.toString()).apply();','putString(PREF, u.toString()).putBoolean(LOCAL_ONLY,false).apply();')
+          edit(p,'if (target.isEmpty()) { state(dir, "Local files retained; no external copy folder selected"); return; }','''if (target.isEmpty() && !automaticPublic(c)) { state(dir, "SAVED locally; choose a folder once for accessible automatic copies"); return; }
+                  if (target.isEmpty()) {
+                      String key=dir.getAbsolutePath();
+                      synchronized(QUEUED){if(!QUEUED.add(key))return; JOBS.incrementAndGet();}
+                      state(dir,"SAVED locally — publishing files to Downloads");
+                      IO.execute(()->{
+                          String result;
+                          try { publishPublic(c,dir); result="COPY COMPLETE: "+publicPath(dir); }
+                          catch(Exception e){result="COPY FAILED: "+e.getClass().getSimpleName()+": "+e.getMessage()+" — originals retained";}
+                          state(dir,result);
+                          synchronized(QUEUED){QUEUED.remove(key);JOBS.decrementAndGet();}
+                          final String msg=result;new Handler(Looper.getMainLooper()).post(()->Toast.makeText(c,msg,Toast.LENGTH_LONG).show());
+                      });
+                      return;
+                  }''')
+          edit(p,'edit().remove(PREF).apply()','edit().remove(PREF).putBoolean(LOCAL_ONLY,true).apply()')
+          edit(p,'"ZIP — video and data", "ZIP — data only", "Copy / retry to chosen folder"','"ZIP — video and data (optional)", "ZIP — data only", "Publish / retry automatic copy"')
+          edit(p,'else if(i==2 && !tree(a).isEmpty()) archive(a,dir);','else if(i==2 && (!tree(a).isEmpty() || automaticPublic(a))) archive(a,dir);')
+          # Add a way to restore automatic default without selecting another tree.
+          edit(p,'.setNegativeButton("Close",null).show();\n    }\n    private static void details', '''.setNegativeButton("Automatic Downloads",(d,w)->{
+                      if(android.os.Build.VERSION.SDK_INT>=29) PreferenceManager.getDefaultSharedPreferences(a).edit().remove(PREF).putBoolean(LOCAL_ONLY,false).apply();
+                      else choose(a);
+                  }).show();
+              }
+              private static void details''')
+          p=j/'MainActivity.java'
+          edit(p,'boolean ok = false;\n            try (java.io.OutputStream stream','boolean ok = false;\n            String exportError = "";\n            try (java.io.OutputStream stream')
+          edit(p,'} catch (Exception e) { android.util.Log.e("RoadScan", "Export failed", e); }','} catch (Exception e) { ok=false; exportError=e.getClass().getSimpleName()+": "+e.getMessage(); android.util.Log.e("RoadScan", "Export failed", e); }')
+          edit(p,'final boolean success = ok;','final boolean success = ok;\n            final String failure = exportError;')
+          edit(p,'"Destination may be incomplete. Original files retained."','"Destination may be incomplete. Original files retained.\\nReason: " + failure')
+          print('Beta 15 automatic public copy and export diagnostics applied')
+          ROADSCAN_BETA15_END
+          python3 "$RUNNER_TEMP/roadscan-beta/rs15_patch.py" mobile/android
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -2445,13 +2536,13 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta14-APK
+          name: RoadScan-Beta15-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta14-Android-Source
+          name: RoadScan-Beta15-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -2465,7 +2556,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta14-Test-Results
+          name: RoadScan-Beta15-Test-Results
           path: |
             mobile/android/app/build/test-results/
             mobile/android/roadscan-tools/beta11-policy-test.txt
