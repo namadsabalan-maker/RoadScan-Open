@@ -2493,6 +2493,136 @@ jobs:
           print('Beta 15 automatic public copy and export diagnostics applied')
           ROADSCAN_BETA15_END
           python3 "$RUNNER_TEMP/roadscan-beta/rs15_patch.py" mobile/android
+          cat > "$RUNNER_TEMP/roadscan-beta/rs16_patch.py" <<'ROADSCAN_BETA16_END'
+          from pathlib import Path
+          import sys
+          app=Path(sys.argv[1])/'app'; j=app/'src/main/java/ru/pilotguru/recorder'
+          def edit(p,old,new):
+              s=p.read_text(); assert s.count(old)==1,(p.name,old[:100],s.count(old)); p.write_text(s.replace(old,new,1))
+          p=app/'build.gradle';edit(p,'versionCode 24','versionCode 25');edit(p,'versionName "1.0-beta15"','versionName "1.0-beta16"')
+          p=j/'SessionLibrary.java';s=p.read_text(); a=s.index('    private static boolean automaticPublic'); b=s.index('    private static final ExecutorService',a)
+          s=s[:a]+'''    private static boolean automaticPublic(Context c) { return android.os.Build.VERSION.SDK_INT >= 29; }
+              static File[] roots(Context c) {
+                  LinkedHashSet<File> result = new LinkedHashSet<>();
+                  for (File base : c.getExternalFilesDirs(null)) if (base != null) result.add(new File(base,"RoadScan-Open"));
+                  result.add(new File(c.getFilesDir(),"RoadScan-Open"));
+                  return result.toArray(new File[0]);
+              }
+              static File selectRoot(Context c) {
+                  File best=null; long most=-1;
+                  for(File root:roots(c)) {
+                      try {
+                          if (!root.isDirectory() && !root.mkdirs()) continue;
+                          if (!root.canWrite()) continue;
+                          File probe=File.createTempFile(".probe-", ".tmp",root);
+                          try(FileOutputStream out=new FileOutputStream(probe)){out.write(1);out.getFD().sync();} finally {probe.delete();}
+                          long free=root.getUsableSpace();
+                          if(free>most){best=root;most=free;}
+                      } catch(Exception ignored) {}
+                  }
+                  return best!=null?best:new File(c.getFilesDir(),"RoadScan-Open");
+              }
+              static File[] sessions(Context c,File root) {
+                  LinkedHashSet<File> list=new LinkedHashSet<>();
+                  LinkedHashSet<File> all=new LinkedHashSet<>(Arrays.asList(roots(c))); all.add(root);
+                  for(File r:all){File[] dirs=r.listFiles(File::isDirectory);if(dirs!=null) Collections.addAll(list,dirs);}
+                  return list.toArray(new File[0]);
+              }
+              private static String publicPath(File dir) { return "Download/RoadScan/" + dir.getName() + "/"; }
+              private static String volume(Context c,File dir) {
+                  if(android.os.Build.VERSION.SDK_INT>=30){
+                      android.os.storage.StorageManager sm=c.getSystemService(android.os.storage.StorageManager.class);
+                      android.os.storage.StorageVolume v=sm==null?null:sm.getStorageVolume(dir);
+                      String name=v==null?null:v.getMediaStoreVolumeName();
+                      if(name!=null && android.provider.MediaStore.getExternalVolumeNames(c).contains(name))return name;
+                  }
+                  if(android.os.Build.VERSION.SDK_INT>=29){
+                      android.os.storage.StorageManager sm=c.getSystemService(android.os.storage.StorageManager.class);
+                      android.os.storage.StorageVolume v=sm==null?null:sm.getStorageVolume(dir);
+                      if(v!=null && !v.isPrimary() && v.getUuid()!=null){String name=v.getUuid().toLowerCase(Locale.US);if(android.provider.MediaStore.getExternalVolumeNames(c).contains(name))return name;}
+                  }
+                  return android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY;
+              }
+              // MediaStore size can be stale while IS_PENDING=1. Verify the published file,
+              // using streaming byte comparison if the provider cannot report a reliable length.
+              private static boolean verified(android.content.ContentResolver resolver,Uri uri,File file) throws IOException {
+                  try(android.os.ParcelFileDescriptor fd=resolver.openFileDescriptor(uri,"r")){
+                      if(fd!=null && fd.getStatSize()==file.length())return true;
+                  } catch(IOException | RuntimeException ignored) {}
+                  try(InputStream in=resolver.openInputStream(uri);InputStream src=new FileInputStream(file)){
+                      if(in==null)return false;
+                      byte[] a=new byte[131072], b=new byte[131072];
+                      for(;;){int n=readChunk(src,a),m=readChunk(in,b);if(n!=m)return false;if(n==0)return true;for(int i=0;i<n;i++)if(a[i]!=b[i])return false;}
+                  }
+              }
+              private static int readChunk(InputStream in,byte[] b)throws IOException {int n=0;while(n<b.length){int k=in.read(b,n,b.length-n);if(k<0)break;if(k==0){int v=in.read();if(v<0)break;b[n++]=(byte)v;}else n+=k;}return n;}
+              private static void publishPublic(Context c, File dir) throws IOException {
+                  android.content.ContentResolver resolver=c.getContentResolver();
+                  Uri collection=android.provider.MediaStore.Downloads.getContentUri(volume(c,dir));
+                  String path=publicPath(dir);
+                  File[] files=dir.listFiles(f->f.isFile()&&!f.getName().startsWith("."));
+                  if(files==null||files.length==0)throw new IOException("No session files");
+                  Arrays.sort(files,(a,b)->Boolean.compare(a.getName().endsWith(".mp4"),b.getName().endsWith(".mp4")));
+                  ArrayList<String> errors=new ArrayList<>(); byte[] buffer=new byte[131072];
+                  for(File file:files){
+                      Uri outUri=null; boolean complete=false;
+                      try{
+                          boolean present=false;
+                          try(android.database.Cursor q=resolver.query(collection,new String[]{"_id","is_pending"},"relative_path=? AND _display_name=?",new String[]{path,file.getName()},null)){
+                              if(q!=null)while(q.moveToNext()){
+                                  Uri existing=android.content.ContentUris.withAppendedId(collection,q.getLong(0));
+                                  if(q.getInt(1)==0 && verified(resolver,existing,file)){present=true;break;}
+                              }
+                          }
+                          if(present)continue;
+                          long free=dir.getUsableSpace();
+                          if(free>0 && free<file.length()+64L*1024*1024)throw new IOException("Insufficient free space for extra public copy");
+                          android.content.ContentValues v=new android.content.ContentValues();
+                          v.put("_display_name",file.getName());v.put("relative_path",path);
+                          v.put("mime_type",file.getName().endsWith(".mp4")?"video/mp4":file.getName().endsWith(".csv")?"text/csv":file.getName().endsWith(".json")?"application/json":"application/octet-stream");v.put("is_pending",1);
+                          outUri=resolver.insert(collection,v);if(outUri==null)throw new IOException("Cannot create destination");
+                          long copied=0;
+                          try(InputStream in=new FileInputStream(file);OutputStream out=resolver.openOutputStream(outUri,"w")){
+                              if(out==null)throw new IOException("Cannot open destination");int n;while((n=in.read(buffer))!=-1){out.write(buffer,0,n);copied+=n;}out.flush();
+                          }
+                          if(copied!=file.length())throw new IOException("Source length mismatch");
+                          android.content.ContentValues done=new android.content.ContentValues();done.put("is_pending",0);
+                          if(resolver.update(outUri,done,null,null)!=1)throw new IOException("Cannot publish destination");
+                          if(!verified(resolver,outUri,file))throw new IOException("Published content not verified");
+                          complete=true;
+                      }catch(Exception e){errors.add(file.getName()+": "+e.getClass().getSimpleName()+": "+e.getMessage());}
+                      finally{if(outUri!=null&&!complete)try{resolver.delete(outUri,null,null);}catch(RuntimeException ignored){}}
+                  }
+                  if(!errors.isEmpty())throw new IOException(android.text.TextUtils.join("; ",errors));
+              }
+          ''' +s[b:];p.write_text(s)
+          edit(p,'String target = tree(c);','String target = "";')
+          edit(p,'SAVED locally; choose a folder once for accessible automatic copies','SAVED locally — available in Recordings (Android 8/9)')
+          edit(p,'String t = tree(c);','String t = "";')
+          edit(p,'File[] dirs = root.listFiles(File::isDirectory);','File[] dirs = sessions(a,root);')
+          edit(p,'.setNeutralButton("Save folder", (d,w) -> storage(a,root))','')
+          a=p.read_text();i=a.index('    static void storage(Activity');k=a.index('    private static void details',i);a=a[:i]+'''    static void storage(Activity a, File root) {
+                  new AlertDialog.Builder(a).setTitle("Automatic storage")
+                    .setMessage("Active storage:\\n"+root.getAbsolutePath()+"\\nFree space: "+String.format(Locale.US,"%.2f GB",root.getUsableSpace()/1e9)+"\\nAll recordings are available in Recordings. Public copies are automatic on Android 10+ when supported. Originals are retained.")
+                    .setPositiveButton("Close",null).show();
+              }
+              static void recover(Context c,File root) {
+                  if(!automaticPublic(c))return;
+                  for(File dir:sessions(c,root)){
+                      String status=archiveStatus(dir);
+                      if(report(dir).optBoolean("recording_saved",false) && (status.startsWith("COPY FAILED")||status.contains("publishing")||status.startsWith("COPY PENDING"))) archive(c,dir);
+                  }
+              }
+          ''' +a[k:];p.write_text(a)
+          edit(p,'else if(i==2 && (!tree(a).isEmpty() || automaticPublic(a))) archive(a,dir);','else if(i==2 && automaticPublic(a)) archive(a,dir);')
+          p=j/'MainActivity.java';edit(p,'File external = getExternalFilesDir(null);\n        storageDir = new File(external != null ? external : getFilesDir(), "RoadScan-Open");','storageDir = SessionLibrary.selectRoot(this);')
+          edit(p,'File[] dirs = storageDir.listFiles();','File[] dirs = SessionLibrary.sessions(this,storageDir);')
+          edit(p,'setContentView(R.layout.activity_main);','setContentView(R.layout.activity_main);\n        if (!RoadScanBackgroundService.active) SessionLibrary.recover(this,storageDir);')
+          edit(p,'"Save: " + SessionLibrary.destination(this)','"AUTO STORAGE: " + (android.os.Environment.isExternalStorageRemovable(storageDir) ? "SD card" : "Internal")') if False else None
+          p=j/'RoadScanBackgroundService.java';edit(p,'File external = getExternalFilesDir(null);\n            storage = new File(external != null ? external : getFilesDir(), "RoadScan-Open");','storage = SessionLibrary.selectRoot(this);')
+          print('Beta 16 automatic storage and independent public file verification applied')
+          ROADSCAN_BETA16_END
+          python3 "$RUNNER_TEMP/roadscan-beta/rs16_patch.py" mobile/android
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -2536,13 +2666,13 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta15-APK
+          name: RoadScan-Beta16-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta15-Android-Source
+          name: RoadScan-Beta16-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -2556,7 +2686,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta15-Test-Results
+          name: RoadScan-Beta16-Test-Results
           path: |
             mobile/android/app/build/test-results/
             mobile/android/roadscan-tools/beta11-policy-test.txt
