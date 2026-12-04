@@ -2674,6 +2674,73 @@ jobs:
           print('Beta 17: GPS quality states and installed version identity')
           ROADSCAN_BETA17_END
           python3 "$RUNNER_TEMP/roadscan-beta/rs17_patch.py" mobile/android
+          cat > "$RUNNER_TEMP/roadscan-beta/EncodedTiming.java" <<'ROADSCAN_BETA18_END'
+          package ru.pilotguru.recorder;
+          import android.media.MediaExtractor;
+          import android.media.MediaFormat;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import org.json.*;
+
+          final class EncodedTiming {
+              static void write(File dir) {
+                  if(dir==null || !dir.isDirectory()) return;
+                  JSONArray results=new JSONArray();
+                  boolean complete=true;
+                  File[] clips=SegmentJournal.videos(dir);
+                  for(File clip:clips){
+                      JSONObject item=new JSONObject();
+                      MediaExtractor ex=null;
+                      File temp=new File(dir,"."+clip.getName()+".pts.tmp");
+                      File target=new File(dir,clip.getName()+".pts.csv");
+                      try {
+                          item.put("file",clip.getName());
+                          ex=new MediaExtractor(); ex.setDataSource(clip.getAbsolutePath());
+                          int track=-1;
+                          for(int i=0;i<ex.getTrackCount();i++){
+                              String mime=ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+                              if(mime!=null && mime.startsWith("video/")){track=i;item.put("codec",mime);break;}
+                          }
+                          if(track<0)throw new IOException("No video track");
+                          ex.selectTrack(track);
+                          long count=0,min=Long.MAX_VALUE,max=Long.MIN_VALUE,prev=0,nonIncreasing=0;
+                          try(FileOutputStream stream=new FileOutputStream(temp); BufferedWriter out=new BufferedWriter(new OutputStreamWriter(stream,StandardCharsets.UTF_8),65536)){
+                              out.write("sample_index,presentation_time_us,sample_flags\n");
+                              while(ex.getSampleTrackIndex()>=0){
+                                  long pts=ex.getSampleTime();
+                                  if(count>0 && pts<=prev)nonIncreasing++;
+                                  min=Math.min(min,pts); max=Math.max(max,pts); prev=pts;
+                                  out.write(Long.toString(count));out.write(',');out.write(Long.toString(pts));out.write(',');out.write(Integer.toString(ex.getSampleFlags()));out.newLine();count++;
+                                  if(!ex.advance())break;
+                              }
+                              out.flush();stream.getFD().sync();
+                          }
+                          if(count==0)throw new IOException("No encoded samples");
+                          if(!temp.renameTo(target))throw new IOException("Cannot publish PTS CSV");
+                          item.put("samples",count);item.put("min_pts_us",min);item.put("max_pts_us",max);item.put("nonincreasing_extractor_order",nonIncreasing);item.put("csv",target.getName());item.put("complete",true);
+                      }catch(Exception e){complete=false;try{item.put("complete",false);item.put("error",e.toString());}catch(JSONException ignored){}}
+                      finally{if(ex!=null)try{ex.release();}catch(Exception ignored){}temp.delete();}
+                      results.put(item);
+                  }
+                  try{
+                      JSONObject report=new JSONObject();report.put("schema_version",1);report.put("complete",complete&&clips.length>0);report.put("absolute_alignment_verified",false);report.put("timebase","per-file MP4 presentation time in microseconds");report.put("note","Extractor order may differ from presentation order. No absolute clock mapping or cross-segment offset is assumed. Samples are not decoded frames.");report.put("segments",results);
+                      File tmp=new File(dir,".encoded_timing.tmp");try(FileOutputStream out=new FileOutputStream(tmp)){out.write(report.toString(2).getBytes(StandardCharsets.UTF_8));out.getFD().sync();}
+                      if(!tmp.renameTo(new File(dir,"encoded_timing.json")))throw new IOException("Cannot publish encoded timing report");
+                  }catch(Exception e){android.util.Log.e("RoadScan","Encoded timing report failed",e);}
+              }
+          }
+          ROADSCAN_BETA18_END
+          cat > "$RUNNER_TEMP/roadscan-beta/rs18_patch.py" <<'ROADSCAN_BETA18_END'
+          from pathlib import Path
+          import sys
+          app=Path(sys.argv[1])/'app'; j=app/'src/main/java/ru/pilotguru/recorder'
+          def edit(p,old,new):
+              s=p.read_text(); assert s.count(old)==1,(p.name,old,s.count(old)); p.write_text(s.replace(old,new,1))
+          (j/'EncodedTiming.java').write_bytes(Path(__file__).with_name('EncodedTiming.java').read_bytes())
+          p=app/'build.gradle';edit(p,'versionCode 26','versionCode 27');edit(p,'versionName "1.0-beta17"','versionName "1.0-beta18"')
+          p=j/'SensorAndVideoRecorder.java';edit(p,'DatasetTiming.write(recordingDir);','DatasetTiming.write(recordingDir);\n        EncodedTiming.write(recordingDir);')
+          ROADSCAN_BETA18_END
+          python3 "$RUNNER_TEMP/roadscan-beta/rs18_patch.py" mobile/android
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -2721,18 +2788,18 @@ jobs:
           apk=$(find mobile/android/app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -print -quit)
           test -n "$apk"
           "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" > "$RUNNER_TEMP/roadscan-apk-badging.txt"
-          grep -F "versionCode='26' versionName='1.0-beta17'" "$RUNNER_TEMP/roadscan-apk-badging.txt"
-          mv "$apk" "$(dirname "$apk")/RoadScan-Beta17-build26.apk"
+          grep -F "versionCode='27' versionName='1.0-beta18'" "$RUNNER_TEMP/roadscan-apk-badging.txt"
+          mv "$apk" "$(dirname "$apk")/RoadScan-Beta18-build27.apk"
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta17-APK
+          name: RoadScan-Beta18-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta17-Android-Source
+          name: RoadScan-Beta18-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -2746,7 +2813,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta17-Test-Results
+          name: RoadScan-Beta18-Test-Results
           path: |
             mobile/android/app/build/test-results/
             mobile/android/roadscan-tools/beta11-policy-test.txt
