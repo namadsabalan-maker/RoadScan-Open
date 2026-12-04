@@ -3156,6 +3156,147 @@ jobs:
           '''+s[i:])
           ROADSCAN_BETA20_END
           python3 "$RUNNER_TEMP/roadscan-beta/rs20_patch.py" mobile/android
+      - name: Apply RoadScan release candidate overlay
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/roadscan-beta/EncoderBoundaryAudit.java" <<'ROADSCAN_RC1_END'
+          package ru.pilotguru.recorder;
+          import java.io.*;
+          import java.util.*;
+          final class EncoderBoundaryAudit {
+              static final class Clip {
+                  int segment; long count, first, last, maxGap, boundaryGap;
+                  Clip(int segment,long first,long boundaryGap){this.segment=segment;this.first=first;this.last=first;this.boundaryGap=boundaryGap;}
+              }
+              static List<Clip> read(Reader reader) throws IOException {
+                  List<Clip> clips=new ArrayList<>();
+                  BufferedReader b=new BufferedReader(reader);
+                  if(!"segment,sample_index,raw_encoder_pts_us,local_pts_us,dequeue_elapsed_ns,key_frame".equals(b.readLine())) throw new IOException("Unexpected encoder clock header");
+                  String line; Clip c=null; long previous=-1;
+                  while((line=b.readLine())!=null){
+                      String[] a=line.split(",",-1);
+                      if(a.length!=6) throw new IOException("Invalid clock row");
+                      int seg=Integer.parseInt(a[0]); long index=Long.parseLong(a[1]), raw=Long.parseLong(a[2]), local=Long.parseLong(a[3]);
+                      long observed=Long.parseLong(a[4]);
+                      if(raw<0 || observed<0 || (previous>=0&&raw<=previous)) throw new IOException("Invalid raw encoder clock");
+                      if(c==null || c.segment!=seg){
+                          if(seg!=clips.size()+1 || index!=0 || local!=0 || !"true".equals(a[5])) throw new IOException("Invalid segment start");
+                          c=new Clip(seg,raw,previous<0?0:raw-previous); clips.add(c);
+                      }
+                      if(index!=c.count || local!=raw-c.first || (!"true".equals(a[5])&&!"false".equals(a[5]))) throw new IOException("Invalid sample index or local clock");
+                      if(c.count>0)c.maxGap=Math.max(c.maxGap,raw-c.last);
+                      c.last=raw;c.count++;previous=raw;
+                  }
+                  if(clips.isEmpty())throw new IOException("Empty encoder clock");
+                  return clips;
+              }
+          }
+          ROADSCAN_RC1_END
+          cat > "$RUNNER_TEMP/roadscan-beta/ReleaseTiming.java" <<'ROADSCAN_RC1_END'
+          package ru.pilotguru.recorder;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import java.util.*;
+          import android.util.AtomicFile;
+          import org.json.*;
+          final class ReleaseTiming {
+              private static JSONObject read(File f)throws Exception{
+                  ByteArrayOutputStream out=new ByteArrayOutputStream();
+                  try(InputStream in=new FileInputStream(f)){byte[] buf=new byte[8192];int n;while((n=in.read(buf))!=-1)out.write(buf,0,n);}
+                  return new JSONObject(new String(out.toByteArray(),StandardCharsets.UTF_8));
+              }
+              private static void save(File f,JSONObject o)throws Exception{
+                  AtomicFile a=new AtomicFile(f);FileOutputStream out=null;
+                  try{out=a.startWrite();out.write(o.toString(2).getBytes(StandardCharsets.UTF_8));a.finishWrite(out);}
+                  catch(Exception e){if(out!=null)a.failWrite(out);throw e;}
+              }
+              static void write(File dir){
+                  if(dir==null||!dir.isDirectory())return;
+                  JSONObject result=new JSONObject();
+                  try{
+                      result.put("schema_version",1);result.put("absolute_alignment_verified",false);
+                      result.put("boundary_alignment_verified",false);
+                      File codec=new File(dir,"codec_report.json");
+                      boolean track=false;String storage="sidecar";
+                      JSONObject cr=null;
+                      if(codec.isFile()){
+                          cr=read(codec);
+                          track=cr.optBoolean("metadata_track_readback_ok",false);
+                          storage=track?"embedded_roadscan_telemetry_and_sidecar":"embedded_readback_unverified_and_sidecar";
+                      }
+                      result.put("metadata_storage",storage);result.put("metadata_track_readback_ok",track);
+                      result.put("status","LEGACY_OR_UNAVAILABLE");
+                      if(cr!=null){
+                          try{
+                              List<EncoderBoundaryAudit.Clip> clips;
+                              try(Reader in=new InputStreamReader(new FileInputStream(new File(dir,"encoder_clock.csv")),StandardCharsets.UTF_8)){clips=EncoderBoundaryAudit.read(in);}
+                              JSONArray checks=cr.getJSONArray("track_checks"), rows=new JSONArray();
+                              boolean counts=checks.length()==clips.size() && cr.optInt("segments",-1)==clips.size();
+                              long total=0;boolean largeGap=false;
+                              for(EncoderBoundaryAudit.Clip c:clips){
+                                  JSONObject row=new JSONObject();String file=SegmentPolicy.name(c.segment);
+                                  row.put("file",file);row.put("samples",c.count);row.put("first_raw_encoder_pts_us",c.first);row.put("last_raw_encoder_pts_us",c.last);
+                                  row.put("max_internal_interval_us",c.maxGap);
+                                  row.put("previous_segment_last_to_first_us",c.segment==1?JSONObject.NULL:c.boundaryGap);
+                                  if(c.boundaryGap>50000)largeGap=true;
+                                  if(c.segment>checks.length())counts=false;
+                                  else {JSONObject check=checks.getJSONObject(c.segment-1);counts &= file.equals(check.optString("file"))&&check.optLong("video_samples",-1)==c.count;}
+                                  total+=c.count;rows.put(row);
+                              }
+                              counts &= total==cr.optLong("video_samples",-1);
+                              result.put("segments",rows);result.put("encoder_sample_count_matches_readback",counts);
+                              result.put("boundary_interval_over_50ms",largeGap);
+                              result.put("status",counts&&cr.optBoolean("complete")?"ENCODER_TIMELINE_CHECKED":"ENCODER_TIMELINE_INCOMPLETE");
+                              result.put("note","Raw encoder PTS is continuous in the recorded clock table; this does not establish physical synchronization or absence of dropped camera frames.");
+                          }catch(Exception e){result.put("status","ENCODER_TIMELINE_UNAVAILABLE");result.put("reason",e.toString());}
+                      }
+                      save(new File(dir,"release_timing.json"),result);
+                      for(String name:new String[]{"dataset_timing.json","alignment_report.json","segments.json"}){
+                          File f=new File(dir,name);if(!f.isFile())continue;
+                          try{
+                              JSONObject o=read(f);o.put("metadata_storage",storage);o.put("metadata_track_readback_ok",track);
+                              o.put("encoder_timeline_report","release_timing.json");
+                              if("segments.json".equals(name)&&cr!=null)o.put("boundary_source","Encoder PTS audit in release_timing.json; physical alignment unverified");
+                              save(f,o);
+                          }catch(Exception e){android.util.Log.e("RoadScan","Cannot update "+name,e);}
+                      }
+                  }catch(Exception e){android.util.Log.e("RoadScan","Release timing report failed",e);}
+              }
+          }
+          ROADSCAN_RC1_END
+          cat > "$RUNNER_TEMP/roadscan-beta/EncoderBoundaryAuditTest.java" <<'ROADSCAN_RC1_END'
+          package ru.pilotguru.recorder;
+          import java.io.*;
+          import java.util.*;
+          public class EncoderBoundaryAuditTest {
+           public static void main(String[] args)throws Exception{
+            String h="segment,sample_index,raw_encoder_pts_us,local_pts_us,dequeue_elapsed_ns,key_frame\n";
+            List<EncoderBoundaryAudit.Clip> c=EncoderBoundaryAudit.read(new StringReader(h+"1,0,100,0,1000,true\n1,1,33433,33333,2000,false\n2,0,66766,0,3000,true\n"));
+            if(c.size()!=2||c.get(0).count!=2||c.get(1).boundaryGap!=33333)throw new AssertionError();
+            try{EncoderBoundaryAudit.read(new StringReader(h+"1,0,100,0,1000,false\n"));throw new AssertionError();}catch(IOException expected){}
+            if(args.length>0)try(Reader r=new FileReader(args[0])){c=EncoderBoundaryAudit.read(r);System.out.println("Actual clock: "+c.size()+" segment(s), "+c.get(0).count+" first-segment samples");}
+            System.out.println("Encoder boundary audit passed");
+           }
+          }
+          ROADSCAN_RC1_END
+          cat > "$RUNNER_TEMP/roadscan-beta/rc1_patch.py" <<'ROADSCAN_RC1_END'
+          from pathlib import Path
+          import sys
+          app=Path(sys.argv[1])/'app'; j=app/'src/main/java/ru/pilotguru/recorder'
+          def edit(p,old,new):
+              s=p.read_text(); assert s.count(old)==1,(p.name,old,s.count(old));p.write_text(s.replace(old,new,1))
+          for n in ('EncoderBoundaryAudit.java','ReleaseTiming.java'):
+              (j/n).write_bytes(Path(__file__).with_name(n).read_bytes())
+          p=app/'build.gradle'
+          edit(p,'versionCode 29','versionCode 30')
+          edit(p,'versionName "1.0-beta20"','versionName "1.0-rc1"')
+          p=j/'SensorAndVideoRecorder.java'
+          edit(p,'AlignmentReport.write(recordingDir);','AlignmentReport.write(recordingDir);\n        ReleaseTiming.write(recordingDir);')
+          p=app/'src/main/res/xml/preferences.xml'
+          edit(p,'Experimental GoPro-style recording','Recording engine: internal telemetry')
+          edit(p,'On: hardware H.264 + internal RoadScan telemetry. Off: stable Beta 19 engine. Changes apply to next recording.','On: internal telemetry + CSV/JSON. Off: compatibility mode (CSV/JSON). Changes apply to the next recording.')
+          ROADSCAN_RC1_END
+          python3 "$RUNNER_TEMP/roadscan-beta/rc1_patch.py" mobile/android
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -3178,6 +3319,12 @@ jobs:
         run: |
           javac -source 8 -target 8 -d "$RUNNER_TEMP/roadscan-test" "$RUNNER_TEMP/roadscan-beta/SegmentPolicy.java" "$RUNNER_TEMP/roadscan-beta/SegmentPolicyTest.java"
           java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.SegmentPolicyTest | tee mobile/android/roadscan-tools/beta14-segment-test.txt
+      - name: Test encoder boundary audit
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/roadscan-test"
+          javac -source 8 -target 8 -d "$RUNNER_TEMP/roadscan-test" "$RUNNER_TEMP/roadscan-beta/EncoderBoundaryAudit.java" "$RUNNER_TEMP/roadscan-beta/EncoderBoundaryAuditTest.java"
+          java -cp "$RUNNER_TEMP/roadscan-test" ru.pilotguru.recorder.EncoderBoundaryAuditTest | tee mobile/android/roadscan-tools/rc1-encoder-boundary-test.txt
       - name: Install Android SDK directly
         shell: bash
         run: |
@@ -3203,19 +3350,19 @@ jobs:
           apk=$(find mobile/android/app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -print -quit)
           test -n "$apk"
           "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" > "$RUNNER_TEMP/roadscan-apk-badging.txt"
-          grep -F "versionCode='29' versionName='1.0-beta20'" "$RUNNER_TEMP/roadscan-apk-badging.txt"
+          grep -F "versionCode='30' versionName='1.0-rc1'" "$RUNNER_TEMP/roadscan-apk-badging.txt"
           grep -F "sdkVersion:'29'" "$RUNNER_TEMP/roadscan-apk-badging.txt"
-          mv "$apk" "$(dirname "$apk")/RoadScan-Beta20-build29.apk"
+          mv "$apk" "$(dirname "$apk")/RoadScan-RC1-build30.apk"
       - name: Upload APK
         uses: actions/upload-artifact@v6
         with:
-          name: RoadScan-Beta20-APK
+          name: RoadScan-RC1-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v6
         with:
-          name: RoadScan-Beta20-Android-Source
+          name: RoadScan-RC1-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -3229,10 +3376,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: RoadScan-Beta20-Test-Results
+          name: RoadScan-RC1-Test-Results
           path: |
             mobile/android/app/build/test-results/
             mobile/android/roadscan-tools/beta11-policy-test.txt
             mobile/android/roadscan-tools/beta13-sync-test.txt
             mobile/android/roadscan-tools/beta14-segment-test.txt
+            mobile/android/roadscan-tools/rc1-encoder-boundary-test.txt
           if-no-files-found: ignore
