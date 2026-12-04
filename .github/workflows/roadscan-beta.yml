@@ -2741,6 +2741,110 @@ jobs:
           p=j/'SensorAndVideoRecorder.java';edit(p,'DatasetTiming.write(recordingDir);','DatasetTiming.write(recordingDir);\n        EncodedTiming.write(recordingDir);')
           ROADSCAN_BETA18_END
           python3 "$RUNNER_TEMP/roadscan-beta/rs18_patch.py" mobile/android
+          cat > "$RUNNER_TEMP/roadscan-beta/FrameAlignment.java" <<'ROADSCAN_BETA19_END'
+          package ru.pilotguru.recorder;
+          import java.io.*;
+          import java.math.BigDecimal;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Locale;
+
+          /** Streaming, candidate-only alignment. Never treats first-frame assumption as verified. */
+          public final class FrameAlignment {
+              static final long TOL_NS=1000000L;
+              static final class Row {
+                  final long id, time, origin;
+                  final boolean exact;
+                  Row(long id,long time,long origin,boolean exact){this.id=id;this.time=time;this.origin=origin;this.exact=exact;}
+              }
+              static String[] fields(String line){return line.replace("\"", "").split(",",-1);}
+              static Row camera(BufferedReader r)throws IOException {
+                  String line=r.readLine();if(line==null)return null;
+                  String[] a=fields(line);if(a.length!=5)throw new IOException("Invalid camera row");
+                  long time=Long.parseLong(a[2]);long rel=new BigDecimal(a[3]).movePointRight(9).longValueExact();
+                  return new Row(Long.parseLong(a[0]),time,Math.subtractExact(time,rel),"true".equalsIgnoreCase(a[4]));
+              }
+              static BufferedReader reader(File f)throws IOException{return new BufferedReader(new InputStreamReader(new FileInputStream(f),StandardCharsets.UTF_8),65536);}
+              static void header(BufferedReader r,String expected)throws IOException{String h=r.readLine();if(h==null||!h.replace("\"", "").equals(expected))throw new IOException("Unexpected CSV header");}
+              public static final class Result {
+                  public long samples,matched,unmatched,cameraSkipped,maxResidualNs,originNs,anchorNs,firstPtsUs;
+              }
+              public static Result align(File cameraFile,File ptsFile,File outFile)throws IOException{
+                  Result result=new Result();
+                  try(BufferedReader c=reader(cameraFile);BufferedReader p=reader(ptsFile);BufferedWriter out=new BufferedWriter(new OutputStreamWriter(new FileOutputStream(outFile),StandardCharsets.UTF_8),65536)){
+                      header(c,"frame_id,camera_timestamp_ns,estimated_elapsed_timestamp_ns,relative_seconds,clock_exact");
+                      header(p,"sample_index,presentation_time_us,sample_flags");
+                      Row current=camera(c);if(current==null||!current.exact)throw new IOException("No comparable camera clock");
+                      result.originNs=current.origin;result.anchorNs=current.time;
+                      out.write("sample_index,presentation_time_us,candidate_camera_frame_id,candidate_elapsed_ns,relative_residual_ns,status\n");
+                      String line;long prevPts=Long.MIN_VALUE,prevCamera=Long.MIN_VALUE;
+                      while((line=p.readLine())!=null){
+                          String[] a=fields(line);if(a.length!=3)throw new IOException("Invalid PTS row");
+                          long id=Long.parseLong(a[0]),pts=Long.parseLong(a[1]);
+                          if(id!=result.samples||pts<0||pts<=prevPts)throw new IOException("Nonincreasing PTS or sample index");
+                          if(result.samples==0)result.firstPtsUs=pts;
+                          long target=Math.addExact(result.anchorNs,Math.multiplyExact(pts-result.firstPtsUs,1000L));
+                          while(current!=null){
+                              if(!current.exact||current.origin!=result.originNs||current.time<=prevCamera)throw new IOException("Camera clock invalid or inconsistent");
+                              if(current.time>=target-TOL_NS)break;
+                              prevCamera=current.time;current=camera(c);result.cameraSkipped++;
+                          }
+                          out.write(id+","+pts+",");
+                          if(current!=null&&Math.abs(current.time-target)<=TOL_NS){
+                              long residual=current.time-target;out.write(current.id+","+current.time+","+residual+",CANDIDATE_ONLY\n");
+                              result.matched++;result.maxResidualNs=Math.max(result.maxResidualNs,Math.abs(residual));prevCamera=current.time;current=camera(c);
+                          }else{out.write(",,,UNMATCHED\n");result.unmatched++;}
+                          result.samples++;prevPts=pts;
+                      }
+                      while(current!=null){if(!current.exact||current.origin!=result.originNs||current.time<=prevCamera)throw new IOException("Invalid trailing camera clock");prevCamera=current.time;current=camera(c);result.cameraSkipped++;}
+                      if(result.samples==0)throw new IOException("No MP4 samples");
+                  }catch(ArithmeticException|NumberFormatException e){throw new IOException("Invalid numeric timestamp",e);}
+                  return result;
+              }
+              public static void main(String[] args)throws Exception {
+                  Result r=align(new File(args[0]),new File(args[1]),new File(args[2]));
+                  System.out.printf(Locale.US,"samples=%d matched=%d unmatched=%d cameraSkipped=%d maxResidualNs=%d originNs=%d anchorNs=%d%n",r.samples,r.matched,r.unmatched,r.cameraSkipped,r.maxResidualNs,r.originNs,r.anchorNs);
+              }
+          }
+          ROADSCAN_BETA19_END
+          cat > "$RUNNER_TEMP/roadscan-beta/AlignmentReport.java" <<'ROADSCAN_BETA19_END'
+          package ru.pilotguru.recorder;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import org.json.JSONObject;
+          final class AlignmentReport {
+              static void write(File dir){
+                  if(dir==null||!dir.isDirectory())return;
+                  File tmp=new File(dir,".frame_alignment.tmp"),target=new File(dir,"frame_alignment.csv");
+                  File reportTmp=new File(dir,".alignment_report.tmp");
+                  try{
+                      JSONObject report=new JSONObject();report.put("schema_version",1);report.put("absolute_alignment_verified",false);
+                      report.put("method","Single-segment first-sample anchor hypothesis; one-to-one relative timestamp matching within 1 ms. A match is not proof of physical synchronization.");
+                      report.put("metadata_storage","sidecar");
+                      try{
+                          File[] clips=SegmentJournal.videos(dir);
+                          if(clips.length!=1)throw new IOException("Multi-segment absolute offsets unavailable; no candidate map generated");
+                          FrameAlignment.Result r=FrameAlignment.align(new File(dir,"frames.csv"),new File(dir,clips[0].getName()+".pts.csv"),tmp);
+                          if(!tmp.renameTo(target))throw new IOException("Cannot publish alignment CSV");
+                          report.put("status","CANDIDATE_ONLY");report.put("samples",r.samples);report.put("matched",r.matched);report.put("unmatched",r.unmatched);report.put("camera_records_skipped",r.cameraSkipped);report.put("max_relative_residual_ns",r.maxResidualNs);report.put("csv_origin_elapsed_ns",r.originNs);report.put("candidate_first_sample_elapsed_ns",r.anchorNs);report.put("first_pts_us",r.firstPtsUs);report.put("csv",target.getName());
+                      }catch(Exception e){report.put("status","UNAVAILABLE");report.put("reason",e.toString());}
+                      try(FileOutputStream out=new FileOutputStream(reportTmp)){out.write(report.toString(2).getBytes(StandardCharsets.UTF_8));out.getFD().sync();}
+                      if(!reportTmp.renameTo(new File(dir,"alignment_report.json")))throw new IOException("Cannot publish report");
+                  }catch(Exception e){android.util.Log.e("RoadScan","Alignment report failed",e);}finally{tmp.delete();reportTmp.delete();}
+              }
+          }
+          ROADSCAN_BETA19_END
+          cat > "$RUNNER_TEMP/roadscan-beta/rs19_patch.py" <<'ROADSCAN_BETA19_END'
+          from pathlib import Path
+          import sys
+          app=Path(sys.argv[1])/'app'; j=app/'src/main/java/ru/pilotguru/recorder'
+          def edit(p,old,new):
+              s=p.read_text(); assert s.count(old)==1,(p.name,old,s.count(old)); p.write_text(s.replace(old,new,1))
+          for name in ('FrameAlignment.java','AlignmentReport.java'):
+              (j/name).write_bytes(Path(__file__).with_name(name).read_bytes())
+          p=app/'build.gradle';edit(p,'minSdkVersion 26','minSdkVersion 29');edit(p,'versionCode 27','versionCode 28');edit(p,'versionName "1.0-beta18"','versionName "1.0-beta19"')
+          p=j/'SensorAndVideoRecorder.java';edit(p,'EncodedTiming.write(recordingDir);','EncodedTiming.write(recordingDir);\n        AlignmentReport.write(recordingDir);')
+          ROADSCAN_BETA19_END
+          python3 "$RUNNER_TEMP/roadscan-beta/rs19_patch.py" mobile/android
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -2788,18 +2892,19 @@ jobs:
           apk=$(find mobile/android/app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -print -quit)
           test -n "$apk"
           "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" > "$RUNNER_TEMP/roadscan-apk-badging.txt"
-          grep -F "versionCode='27' versionName='1.0-beta18'" "$RUNNER_TEMP/roadscan-apk-badging.txt"
-          mv "$apk" "$(dirname "$apk")/RoadScan-Beta18-build27.apk"
+          grep -F "versionCode='28' versionName='1.0-beta19'" "$RUNNER_TEMP/roadscan-apk-badging.txt"
+          grep -F "sdkVersion:'29'" "$RUNNER_TEMP/roadscan-apk-badging.txt"
+          mv "$apk" "$(dirname "$apk")/RoadScan-Beta19-build28.apk"
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta18-APK
+          name: RoadScan-Beta19-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta18-Android-Source
+          name: RoadScan-Beta19-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -2813,7 +2918,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RoadScan-Beta18-Test-Results
+          name: RoadScan-Beta19-Test-Results
           path: |
             mobile/android/app/build/test-results/
             mobile/android/roadscan-tools/beta11-policy-test.txt
