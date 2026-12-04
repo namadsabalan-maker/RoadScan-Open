@@ -2845,6 +2845,317 @@ jobs:
           p=j/'SensorAndVideoRecorder.java';edit(p,'EncodedTiming.write(recordingDir);','EncodedTiming.write(recordingDir);\n        AlignmentReport.write(recordingDir);')
           ROADSCAN_BETA19_END
           python3 "$RUNNER_TEMP/roadscan-beta/rs19_patch.py" mobile/android
+          cat > "$RUNNER_TEMP/roadscan-beta/CodecSurveyRecorder.java" <<'ROADSCAN_BETA20_END'
+          package ru.pilotguru.recorder;
+          
+          import android.hardware.SensorEvent;
+          import android.location.Location;
+          import android.media.MediaCodec;
+          import android.media.MediaCodecInfo;
+          import android.media.MediaCodecList;
+          import android.media.MediaFormat;
+          import android.media.MediaExtractor;
+          import android.media.MediaMuxer;
+          import android.os.Bundle;
+          import android.os.SystemClock;
+          import android.view.Surface;
+          import java.io.*;
+          import java.nio.ByteBuffer;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayDeque;
+          import org.json.JSONObject;
+          
+          /** Experimental surface encoder. Raw PTS is retained; no hardware clock equivalence is asserted. */
+          final class CodecSurveyRecorder {
+              static final String MIME = "application/roadscan.telemetry";
+              private final File dir;
+              private final int rotation, minutes;
+              private final long sizeLimit;
+              private final ArrayDeque<String> events = new ArrayDeque<>();
+              private long dropped, accepted, embedded;
+              private boolean accepting = true;
+              private MediaCodec codec;
+              private Surface surface;
+              private Thread worker;
+              private volatile String failure = "";
+              private volatile boolean eosRequested;
+              private volatile boolean finished;
+              private boolean eosSeen;
+              private MediaMuxer muxer;
+              private boolean muxerStarted;
+              private MediaFormat outputFormat;
+              private int videoTrack, metaTrack, segment;
+              private long segmentBase, lastRaw = Long.MIN_VALUE, segmentBytes, totalFrames, segmentFrames;
+              private boolean keyRequested;
+              private BufferedWriter clock;
+              private final SegmentJournal journal;
+              private String encoderName = "";
+          
+              CodecSurveyRecorder(File dir, int width, int height, int fps, int bitrate, int rotation,
+                                  int minutes, long sizeLimit, SegmentJournal journal) throws IOException {
+                  this.dir=dir; this.rotation=rotation; this.minutes=minutes; this.sizeLimit=sizeLimit; this.journal=journal;
+                  MediaFormat f=MediaFormat.createVideoFormat("video/avc",width,height);
+                  f.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                  f.setInteger(MediaFormat.KEY_BIT_RATE,bitrate);
+                  f.setInteger(MediaFormat.KEY_FRAME_RATE,fps);
+                  f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);
+                  f.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
+                  try {
+                      for(MediaCodecInfo info:new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+                          if(!info.isEncoder() || !info.isHardwareAccelerated()) continue;
+                          try {
+                              if(!info.getCapabilitiesForType("video/avc").isFormatSupported(f)) continue;
+                              codec=MediaCodec.createByCodecName(info.getName());
+                              codec.configure(f,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
+                              surface=codec.createInputSurface(); encoderName=info.getName(); break;
+                          } catch(Exception e) { if(codec!=null)try{codec.release();}catch(Exception ignored){} codec=null; }
+                      }
+                      if(codec==null || surface==null)throw new IOException("No compatible hardware H.264 encoder. Switch off experimental engine in Settings.");
+                  } catch(Exception e){release();throw new IOException("Experimental encoder setup failed",e);}
+              }
+              Surface getSurface(){return surface;}
+              boolean failed(){return !failure.isEmpty();}
+              private synchronized void offer(String event){
+                  if(!accepting)return;
+                  if(events.size()>=4096){dropped++;return;}
+                  events.addLast(event);accepted++;
+              }
+              private static String number(double v){return Double.isFinite(v)?Double.toString(v):"null";}
+              void sensor(SensorEvent e){
+                  StringBuilder b=new StringBuilder("{\"kind\":\"imu\",\"elapsed_ns\":").append(e.timestamp)
+                      .append(",\"type\":").append(e.sensor.getType()).append(",\"accuracy\":").append(e.accuracy).append(",\"values\":[");
+                  for(int i=0;i<e.values.length;i++){if(i>0)b.append(',');b.append(number(e.values[i]));}
+                  offer(b.append("]}").toString());
+              }
+              void gps(Location l,boolean valid){
+                  offer("{\"kind\":\"gps\",\"elapsed_ns\":"+l.getElapsedRealtimeNanos()+",\"utc_ms\":"+l.getTime()+
+                      ",\"lat\":"+number(l.getLatitude())+",\"lon\":"+number(l.getLongitude())+
+                      ",\"alt_m\":"+(l.hasAltitude()?number(l.getAltitude()):"null")+
+                      ",\"speed_mps\":"+(l.hasSpeed()?number(l.getSpeed()):"null")+
+                      ",\"accuracy_m\":"+(l.hasAccuracy()?number(l.getAccuracy()):"null")+
+                      ",\"vertical_accuracy_m\":"+(l.hasVerticalAccuracy()?number(l.getVerticalAccuracyMeters()):"null")+
+                      ",\"valid\":"+valid+"}");
+              }
+              private synchronized byte[] packet(long raw,long observed,boolean terminal){
+                  StringBuilder b=new StringBuilder(2048).append("{\"schema\":1,\"encoder_pts_us\":")
+                      .append(raw).append(",\"dequeue_elapsed_ns\":").append(observed)
+                      .append(",\"terminal\":").append(terminal).append(",\"event_timebase\":\"elapsed_realtime_ns\",\"placement\":\"delivery_batch_not_physical_alignment\",\"events\":[");
+                  boolean first=true;
+                  while(!events.isEmpty() && b.length()<196608){
+                      if(!first)b.append(',');first=false;b.append(events.removeFirst());embedded++;
+                  }
+                  return b.append("]}").toString().getBytes(StandardCharsets.UTF_8);
+              }
+              void start() throws IOException {
+                  try {
+                      clock=new BufferedWriter(new OutputStreamWriter(new FileOutputStream(new File(dir,"encoder_clock.csv")),StandardCharsets.UTF_8),65536);
+                      clock.write("segment,sample_index,raw_encoder_pts_us,local_pts_us,dequeue_elapsed_ns,key_frame\n");
+                      codec.start();
+                      worker=new Thread(this::drain,"RoadScan-codec-drain");worker.start();
+                  }catch(Exception e){release();throw new IOException("Encoder start failed",e);}
+              }
+              private void openSegment(long raw) throws Exception {
+                  segment++; segmentBase=raw; segmentBytes=0;segmentFrames=0;keyRequested=false;
+                  File file=new File(dir,SegmentPolicy.name(segment));
+                  if(file.exists())throw new IOException("Output already exists: "+file.getName());
+                  muxer=new MediaMuxer(file.getAbsolutePath(),MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                  muxer.setOrientationHint(rotation);
+                  videoTrack=muxer.addTrack(outputFormat);
+                  MediaFormat metadata=new MediaFormat(); metadata.setString(MediaFormat.KEY_MIME,MIME);
+                  metaTrack=muxer.addTrack(metadata);muxer.start();muxerStarted=true;
+                  journal.event("CODEC_SEGMENT_START",file.getName()+";raw_encoder_pts_us="+raw);
+              }
+              private void closeSegment() throws Exception {
+                  MediaMuxer m=muxer;boolean started=muxerStarted;muxer=null;muxerStarted=false;
+                  if(m!=null){try{if(started)m.stop();}finally{m.release();}}
+                  if(clock!=null)clock.flush();
+              }
+              private void requestKey(){
+                  if(keyRequested)return;keyRequested=true;
+                  Bundle b=new Bundle();b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);codec.setParameters(b);
+              }
+              private void writeSample(ByteBuffer data,MediaCodec.BufferInfo info,long observed) throws Exception {
+                  long raw=info.presentationTimeUs;
+                  if(raw<0 || raw<=lastRaw)throw new IOException("Non-increasing encoder PTS; experimental engine cannot safely mux this stream");
+                  boolean key=(info.flags&MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0;
+                  if(muxer==null){if(!key)throw new IOException("Initial sample is not a key frame");openSegment(raw);}
+                  long duration=raw-segmentBase;
+                  boolean limit=duration>=minutes*60_000_000L || segmentBytes>=Math.max(1,sizeLimit-Math.min(sizeLimit/8,32_000_000L));
+                  if(limit && key && segmentFrames>0){closeSegment();openSegment(raw);}
+                  else if(limit)requestKey();
+                  if(segmentBytes+info.size>=sizeLimit-Math.min(sizeLimit/16,2_000_000L))throw new IOException("Segment safety limit reached before next key frame");
+                  long local=raw-segmentBase;
+                  MediaCodec.BufferInfo v=new MediaCodec.BufferInfo();v.set(info.offset,info.size,local,key?MediaCodec.BUFFER_FLAG_KEY_FRAME:0);
+                  data.position(info.offset);data.limit(info.offset+info.size);muxer.writeSampleData(videoTrack,data,v);
+                  byte[] bytes=packet(raw,observed,false);
+                  MediaCodec.BufferInfo m=new MediaCodec.BufferInfo();m.set(0,bytes.length,local,0);
+                  muxer.writeSampleData(metaTrack,ByteBuffer.wrap(bytes),m);
+                  clock.write(segment+","+segmentFrames+","+raw+","+local+","+observed+","+key+"\n");
+                  segmentBytes+=info.size+bytes.length;segmentFrames++;totalFrames++;lastRaw=raw;
+              }
+              private void drain(){
+                  try {
+                      MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
+                      for(;;){
+                          int index=codec.dequeueOutputBuffer(info,10000);
+                          if(index==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){if(outputFormat!=null)throw new IOException("Encoder format changed twice");outputFormat=codec.getOutputFormat();continue;}
+                          if(index<0)continue;
+                          try{
+                              boolean eos=(info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0;
+                              if(info.size>0 && (info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)==0){
+                                  if(outputFormat==null)throw new IOException("Missing encoder output format");
+                                  ByteBuffer data=codec.getOutputBuffer(index);if(data==null)throw new IOException("Missing encoder buffer");
+                                  writeSample(data,info,SystemClock.elapsedRealtimeNanos());
+                              }
+                              if(eos){eosSeen=true;break;}
+                          }finally{codec.releaseOutputBuffer(index,false);}
+                      }
+                  }catch(Exception e){failure=e.toString();}
+                  finally{
+                      synchronized(this){accepting=false;}
+                      try{
+                          if(muxer!=null && segmentFrames>0){
+                              long tailPts=lastRaw-segmentBase;
+                              do {
+                                  byte[] tail=packet(lastRaw,SystemClock.elapsedRealtimeNanos(),true);
+                                  MediaCodec.BufferInfo m=new MediaCodec.BufferInfo();m.set(0,tail.length,++tailPts,0);
+                                  muxer.writeSampleData(metaTrack,ByteBuffer.wrap(tail),m);
+                              }while(!events.isEmpty());
+                          }
+                      }catch(Exception e){if(failure.isEmpty())failure=e.toString();}
+                      try{closeSegment();}catch(Exception e){if(failure.isEmpty())failure=e.toString();}
+                      try{if(clock!=null)clock.close();}catch(Exception e){if(failure.isEmpty())failure=e.toString();}
+                      clock=null;finished=true;
+                  }
+              }
+              void stop(){
+                  synchronized(this){accepting=false;}
+                  if(worker==null)throw new IllegalStateException("Encoder not started");
+                  if(!finished && !eosRequested){eosRequested=true;try{codec.signalEndOfInputStream();}catch(Exception e){failure=e.toString();}}
+                  try{worker.join(10000);}catch(InterruptedException e){Thread.currentThread().interrupt();failure="Interrupted waiting for EOS";}
+                  if(worker.isAlive()){failure="Encoder EOS timeout";throw new IllegalStateException(failure);}
+                  if(!eosSeen && failure.isEmpty())failure="Encoder did not return EOS";
+                  if(totalFrames==0 && failure.isEmpty())failure="No encoded video frames";
+                  if(failed())throw new IllegalStateException(failure);
+              }
+              void release(){
+                  synchronized(this){accepting=false;}
+                  if(worker!=null && worker.isAlive()){
+                      try{codec.stop();}catch(Exception ignored){}
+                      try{worker.join(2000);}catch(InterruptedException e){Thread.currentThread().interrupt();}
+                  }
+                  if(codec!=null){try{codec.release();}catch(Exception ignored){}codec=null;}
+                  if(surface!=null){try{surface.release();}catch(Exception ignored){}surface=null;}
+                  if(worker==null && clock!=null){try{clock.close();}catch(Exception ignored){}clock=null;}
+              }
+              private void verifyTracks(JSONObject r) throws Exception {
+                  org.json.JSONArray clips=new org.json.JSONArray();
+                  boolean all=true;long totalVideo=0,totalMetadata=0;
+                  for(File f:SegmentJournal.videos(dir)){
+                      JSONObject item=new JSONObject();item.put("file",f.getName());
+                      MediaExtractor ex=new MediaExtractor();
+                      try{
+                          ex.setDataSource(f.getAbsolutePath());int v=-1,m=-1;
+                          for(int i=0;i<ex.getTrackCount();i++){
+                              String mime=ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+                              if("video/avc".equals(mime))v=i;
+                              if(MIME.equals(mime))m=i;
+                          }
+                          long vc=0,mc=0;
+                          if(v>=0){ex.selectTrack(v);while(ex.getSampleTrackIndex()>=0){vc++;if(!ex.advance())break;}ex.unselectTrack(v);}
+                          if(m>=0){MediaExtractor meta=new MediaExtractor();try{meta.setDataSource(f.getAbsolutePath());meta.selectTrack(m);while(meta.getSampleTrackIndex()>=0){mc++;if(!meta.advance())break;}}finally{meta.release();}}
+                          item.put("video_samples",vc);item.put("metadata_samples",mc);item.put("metadata_track_found",m>=0);
+                          boolean ok=vc>0&&mc>=vc;item.put("sample_counts_ok",ok);all &=ok;totalVideo+=vc;totalMetadata+=mc;
+                      }catch(Exception e){all=false;item.put("error",e.toString());}finally{ex.release();}
+                      clips.put(item);
+                  }
+                  r.put("track_checks",clips);r.put("metadata_track_readback_ok",all&&totalVideo==totalFrames&&totalVideo>0);
+                  r.put("metadata_samples_readback",totalMetadata);
+              }
+              void report(){
+                  try{
+                      JSONObject r=new JSONObject();r.put("engine","experimental_camera2_mediacodec_mediamuxer");r.put("encoder",encoderName);
+                      r.put("metadata_mime",MIME);r.put("gpmf_compatible",false);r.put("absolute_alignment_verified",false);
+                      r.put("metadata_placement","Delivery batches on video PTS; embedded event elapsed timestamps are raw; no common clock mapping assumed");
+                      r.put("segments",segment);r.put("video_samples",totalFrames);r.put("eos_seen",eosSeen);r.put("complete",finished&&eosSeen&&!failed()&&totalFrames>0);
+                      synchronized(this){r.put("events_accepted",accepted);r.put("events_embedded_attempted",embedded);r.put("events_dropped_queue",dropped);r.put("events_pending",events.size());r.put("metadata_queue_complete",finished&&dropped==0&&events.isEmpty());}
+                      r.put("error",failure);r.put("clock_csv","encoder_clock.csv");
+                      if(finished)verifyTracks(r);
+                      File tmp=new File(dir,".codec_report.tmp");try(FileOutputStream out=new FileOutputStream(tmp)){out.write(r.toString(2).getBytes(StandardCharsets.UTF_8));out.getFD().sync();}
+                      if(!tmp.renameTo(new File(dir,"codec_report.json")))throw new IOException("Cannot publish codec report");
+                  }catch(Exception e){android.util.Log.e("RoadScan","Codec report failed",e);}
+              }
+          }
+          ROADSCAN_BETA20_END
+          cat > "$RUNNER_TEMP/roadscan-beta/rs20_patch.py" <<'ROADSCAN_BETA20_END'
+          from pathlib import Path
+          import sys
+          app=Path(sys.argv[1])/'app'; j=app/'src/main/java/ru/pilotguru/recorder'
+          def edit(p,old,new):
+              s=p.read_text(); assert s.count(old)==1,(p.name,old[:120],s.count(old)); p.write_text(s.replace(old,new,1))
+          (j/'CodecSurveyRecorder.java').write_bytes(Path(__file__).with_name('CodecSurveyRecorder.java').read_bytes())
+          p=app/'build.gradle';edit(p,'versionCode 28','versionCode 29');edit(p,'versionName "1.0-beta19"','versionName "1.0-beta20"')
+          p=j/'SensorAndVideoRecorder.java'
+          edit(p,'    private MediaRecorder videoRecorder;','''    private MediaRecorder videoRecorder;
+              private CodecSurveyRecorder codecRecorder;
+              private String captureEngine = "legacy_mediarecorder";
+              private String codecFallbackReason = "";''')
+          s=p.read_text(); a=s.index('            videoRecorder = new MediaRecorder();'); b=s.index('            sensorRecorder.start(',a)
+          legacy=s[a:b]; c=legacy.index('            segmentMinutes = SegmentPolicy.minutes('); d=legacy.index('            videoRecorder.setMaxFileSize(segmentLimit);',c); config=legacy[c:d]; legacy=legacy[:c]+legacy[d:]
+          legacy=legacy.replace('            Surface recorderSurface =\n                    videoRecorder.getSurface();','            recorderSurface = videoRecorder.getSurface();')
+          new=config+'''            Surface recorderSurface;
+                      Integer orientationValue = cameraCharacteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                      int codecRotation = orientationValue == null ? 0 : (orientationValue-displayRotationEnum*90+360)%360;
+                      if (android.preference.PreferenceManager.getDefaultSharedPreferences(parentActivity).getBoolean("roadscan_codec_engine", true)) {
+                          try {
+                              codecRecorder = new CodecSurveyRecorder(recordingDir,videoWidth,videoHeight,requestedFps,requestedBitrate,codecRotation,segmentMinutes,segmentLimit,segmentJournal);
+                              captureEngine = "experimental_camera2_mediacodec_mediamuxer";
+                          } catch (IOException e) {
+                              codecFallbackReason = e.toString();
+                              Log.w(TAG,"Experimental encoder unavailable, using stable engine",e);
+                          }
+                      }
+                      if(codecRecorder != null) {
+                          recorderSurface = codecRecorder.getSurface();
+                          sensorRecorder.setCodecTelemetry(codecRecorder);
+                      } else {
+          '''+legacy+'''            }
+          
+          '''
+          s=s[:a]+new+s[b:];p.write_text(s)
+          edit(p,'            videoRecorder.start();','            if(codecRecorder != null) codecRecorder.start(); else videoRecorder.start();')
+          edit(p,'        acceptingSegments = false;\n        pendingSegment = null;','        captureEngine = "legacy_mediarecorder";\n        codecFallbackReason = "";\n        acceptingSegments = false;\n        pendingSegment = null;')
+          # Keep callback and sensor output independent of optional metadata; release even on failed start.
+          s=p.read_text(); old='''        if (mediaRecorderStarted
+                          && videoRecorder != null) {'''; assert s.count(old)==2; s=s.replace(old,'''        if (mediaRecorderStarted
+                          && (videoRecorder != null || codecRecorder != null)) {'''); assert s.count('                videoRecorder.stop();')==2;s=s.replace('                videoRecorder.stop();','                if(codecRecorder != null) codecRecorder.stop(); else videoRecorder.stop();');p.write_text(s)
+          edit(p,'    private void releaseMediaRecorder() {','''    private void releaseMediaRecorder() {
+                  sensorRecorder.setCodecTelemetry(null);
+                  if(codecRecorder != null){
+                      codecRecorder.release();
+                      codecRecorder.report();
+                      codecRecorder = null;
+                  }''')
+          edit(p,'                        || mediaRecorderError);','                        || mediaRecorderError || (codecRecorder != null && codecRecorder.failed()));')
+          edit(p,'            writer.name("application")','''            writer.name("capture_engine").value(captureEngine);
+                      writer.name("codec_fallback_reason").value(codecFallbackReason);
+                      writer.name("application")''')
+          p=j/'SensorDataSaver.java'
+          edit(p,'    private void writeUniversalSensor(','''    private volatile CodecSurveyRecorder codecTelemetry;
+              void setCodecTelemetry(CodecSurveyRecorder recorder){codecTelemetry=recorder;}
+              private void writeUniversalSensor(''')
+          edit(p,'        long time = event.timestamp;\n\n        JsonWriter writer =','''        long time = event.timestamp;
+                  CodecSurveyRecorder metadata = codecTelemetry;
+                  if(metadata != null) metadata.sensor(event);
+          
+                  JsonWriter writer =''')
+          edit(p,'                boolean valid = isValidGps(location);','''                boolean valid = isValidGps(location);
+                          CodecSurveyRecorder metadata = codecTelemetry;
+                          if(metadata != null) metadata.gps(location,valid);''')
+          p=app/'src/main/res/xml/preferences.xml';s=p.read_text();i=s.rfind('</PreferenceScreen>');assert i>=0;p.write_text(s[:i]+'''    <CheckBoxPreference android:key="roadscan_codec_engine" android:title="Experimental GoPro-style recording" android:summary="On: hardware H.264 + internal RoadScan telemetry. Off: stable Beta 19 engine. Changes apply to next recording." android:defaultValue="true" />
+          '''+s[i:])
+          ROADSCAN_BETA20_END
+          python3 "$RUNNER_TEMP/roadscan-beta/rs20_patch.py" mobile/android
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -2876,7 +3187,7 @@ jobs:
           set -o pipefail
           "$SDKMANAGER" --install "platforms;android-35" "build-tools;34.0.0"
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.9'
       - name: Update repositories
@@ -2892,19 +3203,19 @@ jobs:
           apk=$(find mobile/android/app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -print -quit)
           test -n "$apk"
           "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" > "$RUNNER_TEMP/roadscan-apk-badging.txt"
-          grep -F "versionCode='28' versionName='1.0-beta19'" "$RUNNER_TEMP/roadscan-apk-badging.txt"
+          grep -F "versionCode='29' versionName='1.0-beta20'" "$RUNNER_TEMP/roadscan-apk-badging.txt"
           grep -F "sdkVersion:'29'" "$RUNNER_TEMP/roadscan-apk-badging.txt"
-          mv "$apk" "$(dirname "$apk")/RoadScan-Beta19-build28.apk"
+          mv "$apk" "$(dirname "$apk")/RoadScan-Beta20-build29.apk"
       - name: Upload APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
-          name: RoadScan-Beta19-APK
+          name: RoadScan-Beta20-APK
           path: mobile/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
       - name: Upload integrated source
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
-          name: RoadScan-Beta19-Android-Source
+          name: RoadScan-Beta20-Android-Source
           path: |
             mobile/android/app/src/
             mobile/android/app/build.gradle
@@ -2916,9 +3227,9 @@ jobs:
           if-no-files-found: error
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
-          name: RoadScan-Beta19-Test-Results
+          name: RoadScan-Beta20-Test-Results
           path: |
             mobile/android/app/build/test-results/
             mobile/android/roadscan-tools/beta11-policy-test.txt
